@@ -36,6 +36,9 @@ pub(crate) async fn get_filename(
     // Determine filename
     let filename = if let Some(name) = options.overriden_filename {
         name.to_string()
+    } else if extra::overture::is_generator_url(url) {
+        // The generator and preview share a token-number basename.
+        "animation.html".to_string()
     } else if is_data_url(url) {
         options.fallback_filename.unwrap_or("content".to_string())
     } else {
@@ -235,6 +238,18 @@ pub(crate) async fn write_and_postprocess_file(
             let parent = file_path.parent().ok_or_else(|| {
                 anyhow::anyhow!("File path has no parent directory: {}", file_path.display())
             })?;
+            if extra::overture::is_generator_url(url)
+                && let Some(local_html) = extra::overture::localize(&content_str, parent).await?
+            {
+                if local_html.as_ref() != content_str {
+                    crate::httpclient::stream::write_reader_to_file(
+                        &mut local_html.as_bytes(),
+                        file_path,
+                    )
+                    .await?;
+                }
+                return Ok(());
+            }
             download_html_resources(&content_str, url, parent)
                 .await
                 .map_err(|e| {
@@ -244,6 +259,7 @@ pub(crate) async fn write_and_postprocess_file(
                         e
                     )
                 })?;
+            extra::chan_unity::capture_streaming_assets(url, &content_str, parent).await?;
         }
         _ => {
             if !content.is_empty() {
@@ -345,6 +361,41 @@ pub async fn read_metadata<T: serde::de::DeserializeOwned>(
     let metadata = serde_json::from_slice(&bytes)
         .map_err(|e| anyhow::anyhow!("Failed to parse {}: {}", file_path.display(), e))?;
     Ok(Some(metadata))
+}
+
+#[cfg(test)]
+mod get_filename_tests {
+    use super::*;
+    use crate::chain::common::ContractTokenId;
+
+    #[tokio::test]
+    async fn uses_html_for_overture_even_when_the_preview_has_the_same_basename() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = ContractTokenId {
+            chain_name: "eip155:1".into(),
+            address: "0x000000dab303a194b3f55d4702b24740ad5a2f00".into(),
+            token_id: "46".into(),
+        };
+        let source = format!("https://generator.artblocks.io/1/{}/46", token.address);
+        let path = get_filename(
+            &source,
+            &token,
+            dir.path(),
+            Options {
+                overriden_filename: None,
+                fallback_filename: Some("animation".into()),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(path.file_name().unwrap(), "animation.html");
+        fs::create_dir_all(path.parent().unwrap()).await.unwrap();
+        fs::write(path.with_file_name("46.png"), b"preview")
+            .await
+            .unwrap();
+        assert!(try_exists(&path).await.unwrap().is_none());
+    }
 }
 
 #[cfg(test)]

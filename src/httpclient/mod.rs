@@ -178,6 +178,9 @@ impl HttpClient {
         let mut file_path = get_filename(url, token, output_path, options).await?;
 
         if let Some(existing_path) = try_exists(&file_path).await? {
+            if existing_path.extension().is_some_and(|ext| ext == "html") {
+                write_and_postprocess_file(&existing_path, &[], url).await?;
+            }
             tracing::debug!(
                 "File already exists at {} (skipping download)",
                 existing_path.display()
@@ -675,6 +678,43 @@ mod fetch_and_write_tests {
             overriden_filename: None,
             fallback_filename: Some("image".to_string()),
         }
+    }
+
+    #[tokio::test]
+    async fn fills_missing_dependencies_of_an_existing_html_file() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/image.png"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(PNG_1X1))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let out = TempDir::new().unwrap();
+        let token = token();
+        let url = format!("{}/index.html", server.uri());
+        let index = get_filename(&url, &token, out.path(), image_options())
+            .await
+            .unwrap();
+        tokio::fs::create_dir_all(index.parent().unwrap())
+            .await
+            .unwrap();
+        let html = b"<!DOCTYPE html><img src=\"image.png\">";
+        tokio::fs::write(&index, html).await.unwrap();
+
+        let saved = HttpClient::new()
+            .fetch_and_write(&url, &token, out.path(), image_options())
+            .await
+            .unwrap();
+
+        assert_eq!(saved, index);
+        assert_eq!(tokio::fs::read(&saved).await.unwrap(), html);
+        assert_eq!(
+            tokio::fs::read(saved.with_file_name("image.png"))
+                .await
+                .unwrap(),
+            PNG_1X1
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[tokio::test]

@@ -1,10 +1,12 @@
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use anyhow::Result;
 use regex::Regex;
 use scraper::{Html, Selector};
 use tokio::fs;
+use tokio::io::AsyncReadExt;
 use tracing::{debug, info, warn};
 use url::Url;
 
@@ -108,13 +110,75 @@ pub(crate) fn strip_gateway_injected_markup(html: &str) -> String {
 }
 
 /// Fetch `absolute_url` (with IPFS gateway fallback) and stream it to `resource_path`.
-async fn download_resource(absolute_url: &str, resource_path: &Path) -> Result<()> {
+pub(crate) async fn download_resource(absolute_url: &str, resource_path: &Path) -> Result<PathBuf> {
     debug!("Downloading HTML resource: {}", absolute_url);
     let (response, _status) = try_fetch_response(absolute_url, IPFS_GATEWAYS, &ProcessEnv).await;
     let response = response?;
     info!("Saving HTML resource at {}", resource_path.display());
-    stream_http_to_file(response, resource_path).await?;
+    let saved = stream_http_to_file(response, resource_path).await?;
     info!("Saved HTML resource at {}", resource_path.display());
+    Ok(saved)
+}
+
+const MAX_STYLESHEET_BYTES: u64 = 1024 * 1024;
+const MAX_STYLESHEETS: usize = 32;
+const MAX_STYLESHEET_DEPENDENCIES: usize = 128;
+
+// Match simple relative paths in url(), skipping comments and standalone strings.
+static STYLESHEET_URL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?is)/\*.*?\*/|\burl\(\s*(?:"([\w./-]+)"|'([\w./-]+)'|([\w./-]+))\s*\)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'"#,
+    )
+    .expect("Static stylesheet URL pattern should always be valid")
+});
+
+async fn download_stylesheet_resources(
+    stylesheet_url: &str,
+    stylesheet_path: &Path,
+    seen: &mut HashSet<std::path::PathBuf>,
+) -> Result<()> {
+    let Some(dir) = stylesheet_path.parent() else {
+        return Ok(());
+    };
+    let mut bytes = Vec::new();
+    fs::File::open(stylesheet_path)
+        .await?
+        .take(MAX_STYLESHEET_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    if bytes.len() as u64 > MAX_STYLESHEET_BYTES {
+        return Ok(());
+    }
+    let Ok(css) = std::str::from_utf8(&bytes) else {
+        return Ok(());
+    };
+    let source = Url::parse(stylesheet_url)?;
+    for captures in STYLESHEET_URL.captures_iter(css) {
+        if seen.len() >= MAX_STYLESHEET_DEPENDENCIES {
+            break;
+        }
+        let Some(reference) = captures.iter().skip(1).flatten().next() else {
+            continue;
+        };
+        let reference = reference.as_str();
+        if !is_safe_resource_path(reference) || Path::new(reference).extension().is_none() {
+            continue;
+        }
+        let path = dir.join(reference);
+        if !seen.insert(path.clone()) || fs::try_exists(&path).await? {
+            continue;
+        }
+        let url = source.join(reference)?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).await?;
+        }
+        if download_resource(url.as_str(), &path).await.is_err() {
+            warn!(
+                "Failed to download stylesheet resource at {}",
+                path.display()
+            );
+        }
+    }
     Ok(())
 }
 
@@ -227,6 +291,8 @@ pub async fn download_html_resources(
     };
 
     let mut downloaded_files = Vec::new();
+    let mut stylesheets = HashSet::new();
+    let mut stylesheet_dependencies = HashSet::new();
     for (absolute_url, resource_url, resource_path) in &resources {
         if !is_safe_resource_path(resource_url) {
             continue;
@@ -241,6 +307,23 @@ pub async fn download_html_resources(
             continue;
         }
         downloaded_files.push(resource_path.clone());
+        if stylesheets.len() < MAX_STYLESHEETS
+            && stylesheet_dependencies.len() < MAX_STYLESHEET_DEPENDENCIES
+            && Url::parse(resource_url).is_err()
+            && resource_path.extension().is_some_and(|ext| ext == "css")
+            && stylesheets.insert(resource_path)
+            && let Err(error) = download_stylesheet_resources(
+                absolute_url,
+                resource_path,
+                &mut stylesheet_dependencies,
+            )
+            .await
+        {
+            warn!(
+                "Failed to read archived stylesheet {}: {error}",
+                resource_path.display()
+            );
+        }
     }
 
     // 2. Additive: Recursive post-processing for additional resources
@@ -754,6 +837,80 @@ mod download_html_resources_tests {
     use tempfile::TempDir;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn downloads_relative_assets_from_archived_stylesheets() {
+        let server = MockServer::start().await;
+        let dir = TempDir::new().unwrap();
+        let css_dir = dir.path().join("TemplateData");
+        fs::create_dir(&css_dir).await.unwrap();
+        fs::write(
+            css_dir.join("style.css"),
+            r#"
+            /* url(not-a-resource.png) */
+            .empty { background: url('progress-bar-empty-light.png') }
+            .full { background: url(images/mfc-progress-bar-full-light.png) }
+            .unsafe { background: url(../outside.png) }
+            .missing { background: url("missing.png") }
+            .label { content: "url(not-a-resource.png)" }
+            "#,
+        )
+        .await
+        .unwrap();
+        let paths = [
+            "progress-bar-empty-light.png",
+            "images/mfc-progress-bar-full-light.png",
+        ];
+        for file in paths {
+            Mock::given(method("GET"))
+                .and(path(format!("/edition/TemplateData/{file}")))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(b"image"))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/edition/TemplateData/missing.png"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let html = r#"<link rel="stylesheet" href="TemplateData/style.css">"#;
+        download_html_resources(
+            html,
+            &format!("{}/edition/index.html", server.uri()),
+            dir.path(),
+        )
+        .await
+        .unwrap();
+
+        for file in paths {
+            assert_eq!(fs::read(css_dir.join(file)).await.unwrap(), b"image");
+        }
+        assert!(!css_dir.join("missing.png").exists());
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn ignores_stylesheets_above_the_scan_limit() {
+        let server = MockServer::start().await;
+        let dir = TempDir::new().unwrap();
+        let css = dir.path().join("oversized.css");
+        let mut content = ".empty { background: url(image.png) }".to_string();
+        content.push_str(&" ".repeat(MAX_STYLESHEET_BYTES as usize));
+        fs::write(&css, content).await.unwrap();
+
+        download_html_resources(
+            r#"<link rel="stylesheet" href="oversized.css">"#,
+            &server.uri(),
+            dir.path(),
+        )
+        .await
+        .unwrap();
+
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
 
     #[tokio::test]
     async fn downloads_unity_build_files_referenced_via_build_url() {
