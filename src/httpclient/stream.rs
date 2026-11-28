@@ -44,7 +44,7 @@ pub(crate) async fn stream_http_to_file(
     write_reader_to_file(&mut reader, &file_path).await
 }
 
-async fn write_reader_to_file<R: AsyncRead + Unpin>(
+pub(crate) async fn write_reader_to_file<R: AsyncRead + Unpin>(
     reader: &mut R,
     file_path: &Path,
 ) -> Result<PathBuf> {
