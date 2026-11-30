@@ -1060,21 +1060,6 @@ pub async fn content(
     ) {
         return Ok((StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response());
     }
-    if method == axum::http::Method::GET
-        && !headers.contains_key(header::RANGE)
-        && !state.unsafe_skip_checksum_check
-        && let Some(digest) = &archive.sha256
-        && crate::server::hashing::compute_file_sha256(&path)
-            .await
-            .map_err(ApiError::internal)?
-            != *digest
-    {
-        return Err(problem(
-            500,
-            "integrity_failure",
-            "Archive failed its integrity check",
-        ));
-    }
     let range = if headers
         .get(header::IF_RANGE)
         .and_then(|v| v.to_str().ok())
@@ -1098,6 +1083,21 @@ pub async fn content(
             }
         },
     };
+    if method == axum::http::Method::GET
+        && parsed.is_none()
+        && !state.unsafe_skip_checksum_check
+        && let Some(digest) = &archive.sha256
+        && crate::server::hashing::compute_file_sha256(&path)
+            .await
+            .map_err(ApiError::internal)?
+            != *digest
+    {
+        return Err(problem(
+            500,
+            "integrity_failure",
+            "Archive failed its integrity check",
+        ));
+    }
     let (start, length, status) = if let Some(range) = &parsed {
         (
             *range.start(),
@@ -1193,6 +1193,65 @@ pub async fn method_not_allowed() -> Response {
         "Method not allowed for this resource",
     )
     .into_response()
+}
+
+#[cfg(test)]
+mod content_tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::server::database::mock::{MockDatabase, state};
+
+    #[tokio::test]
+    async fn verifies_full_download_after_if_range_mismatch() {
+        let directory = tempfile::tempdir().unwrap();
+        let original = b"original archive";
+        let digest = format!("{:x}", Sha256::digest(original));
+        let id = Uuid::new_v4().to_string();
+        let archive = Archive {
+            links: Default::default(),
+            id: id.clone(),
+            backup_id: Uuid::new_v4().to_string(),
+            created_at: Utc::now(),
+            state: State::Ready,
+            format: ArchiveFormat::Zip,
+            expires_at: None,
+            sha256: Some(digest.clone()),
+            size_bytes: Some(original.len() as u64),
+            operation_id: None,
+            error: None,
+            deletion_requested_at: None,
+            deleted_at: None,
+        };
+        let state = state(
+            Arc::new(MockDatabase {
+                document: Some(serde_json::to_value(archive).unwrap()),
+                ..Default::default()
+            }),
+            directory.path(),
+        );
+        let path = state.storage.blob_path(&digest).unwrap();
+        tokio::fs::create_dir_all(path.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(path, b"modified archive").await.unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RANGE, "bytes=0-3".parse().unwrap());
+        headers.insert(header::IF_RANGE, "\"stale\"".parse().unwrap());
+        let error = content(
+            AxumState(state),
+            ApiPath(id),
+            Query(DownloadQuery::default()),
+            headers,
+            axum::http::Method::GET,
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.0.status, 500);
+        assert_eq!(error.0.r#type, "urn:nftbk:problem:integrity_failure");
+    }
 }
 
 #[cfg(test)]
