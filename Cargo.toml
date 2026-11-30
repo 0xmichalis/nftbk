@@ -54,7 +54,7 @@ sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "chrono", "js
 subtle = "2"
 tar = "0.4"
 tezos-contract = { git = "https://github.com/0xmichalis/tezos-rust-sdk", tag = "v0.4.3" }
-tezos-core = { git = "https://github.com/0xmichalis/tezos-rust-sdk", tag = "v0.4.3", features = ["full_crypto"] }
+tezos-core = { git = "https://github.com/0xmichalis/tezos-rust-sdk", tag = "v0.4.3" }
 tezos-michelson = { git = "https://github.com/0xmichalis/tezos-rust-sdk", tag = "v0.4.3" }
 tezos-rpc = { git = "https://github.com/0xmichalis/tezos-rust-sdk", tag = "v0.4.3" }
 time = { version = "0.3", features = ["macros", "formatting"] }
@@ -74,9 +74,7 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2", "
 
 [dev-dependencies]
 cargo-husky = { version = "1", default-features = false, features = ["user-hooks"] }
-ed25519-dalek = { version = "2", features = ["rand_core"] }
 p256 = { version = "0.14", features = ["pkcs8"] }
-rand_core = "0.6"
 tempfile = "3.8"
 tokio-test = "0.4"
 tower = { version = "0.4", features = ["util"] }

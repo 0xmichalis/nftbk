@@ -237,17 +237,21 @@ mod tests {
     use super::*;
     use tokio_test::block_on;
 
+    // Public test vector from RFC 8032 §7.1, test 1. Coinbase expects seed || public key.
+    fn ed25519_test_keypair() -> (String, String) {
+        let keypair = hex::decode(concat!(
+            "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+        ))
+        .unwrap();
+        let public_key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&keypair[32..]);
+        let private_key = base64::engine::general_purpose::STANDARD.encode(&keypair);
+        (private_key, public_key)
+    }
+
     #[test]
     fn test_generate_cdp_jwt_ed25519_default_and_params() {
-        use ed25519_dalek::{SigningKey as EdSigningKey, VerifyingKey as EdVerifyingKey};
-        use rand_core::OsRng as EdOsRng;
-
-        let signing_key = EdSigningKey::generate(&mut EdOsRng);
-        let verifying_key: EdVerifyingKey = (&signing_key).into();
-        let mut concat = Vec::with_capacity(64);
-        concat.extend_from_slice(&signing_key.to_bytes());
-        concat.extend_from_slice(verifying_key.as_bytes());
-        let b64 = base64::engine::general_purpose::STANDARD.encode(concat);
+        let (b64, _) = ed25519_test_keypair();
 
         // default expiration
         let t1 = generate_cdp_jwt(
@@ -275,17 +279,7 @@ mod tests {
 
     #[test]
     fn test_generate_cdp_jwt_headers_and_claims_verified() {
-        use base64::Engine;
-        use ed25519_dalek::{SigningKey as EdSigningKey, VerifyingKey as EdVerifyingKey};
-        use rand_core::OsRng as EdOsRng;
-
-        // Generate keypair and the base64 seed+public secret
-        let signing_key = EdSigningKey::generate(&mut EdOsRng);
-        let verifying_key: EdVerifyingKey = (&signing_key).into();
-        let mut concat = Vec::with_capacity(64);
-        concat.extend_from_slice(&signing_key.to_bytes());
-        concat.extend_from_slice(verifying_key.as_bytes());
-        let secret_b64 = base64::engine::general_purpose::STANDARD.encode(concat);
+        let (secret_b64, x_b64url) = ed25519_test_keypair();
 
         let api_key_id = "kid_123";
         let method = "GET";
@@ -295,7 +289,6 @@ mod tests {
             .expect("jwt generated");
 
         // Build a public JWK for verification
-        let x_b64url = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(verifying_key); // 32 bytes
         let mut pub_jwk = Jwk::new("OKP");
         pub_jwk.set_curve("Ed25519");
         pub_jwk.set_algorithm("EdDSA");
