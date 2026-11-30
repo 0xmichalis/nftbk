@@ -49,13 +49,12 @@ cp .env.postgres.example .env.postgres
 SQLX_OFFLINE=true make run
 ```
 
-The server applies database migrations on startup and listens at
-`http://127.0.0.1:8080`. Browse its interactive API reference at
-[/v2/swagger-ui](http://127.0.0.1:8080/v2/swagger-ui); the OpenAPI JSON is at
+The server listens at `http://127.0.0.1:8080`. Browse the API reference at
+[/v2/swagger-ui](http://127.0.0.1:8080/v2/swagger-ui). The OpenAPI JSON is at
 [/v2/openapi.json](http://127.0.0.1:8080/v2/openapi.json).
 
-See the [running guide](docs/running.md) for CLI options, an existing
-database, manual migrations, and download behavior.
+For CLI options, an existing database, and download behavior, see the
+[running guide](docs/running.md).
 
 ## Documentation
 
@@ -63,6 +62,8 @@ database, manual migrations, and download behavior.
   import, JWT authentication, IPFS pinning, and x402 payments.
 - [Running nftbk](docs/running.md): CLI and server usage, PostgreSQL,
   storage, and content download limits.
+- [Architecture](docs/architecture.md) covers local and server backup paths.
+- [Database schema](docs/database.md) shows PostgreSQL tables and relationships.
 - [Development](docs/development.md): checks, SQLx query cache, and coverage.
 
 ## Contribute
