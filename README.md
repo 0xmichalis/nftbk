@@ -63,6 +63,8 @@ database, manual migrations, and download behavior.
   import, JWT authentication, IPFS pinning, and x402 payments.
 - [Running nftbk](docs/running.md): CLI and server usage, PostgreSQL,
   storage, and content download limits.
+- [Architecture](docs/architecture.md) covers local and server backup paths.
+- [Database schema](docs/database.md) shows PostgreSQL tables and relationships.
 - [Development](docs/development.md): checks, SQLx query cache, and coverage.
 
 ## Contribute
