@@ -3,6 +3,8 @@ use std::time::Duration;
 use tokio::time::sleep;
 use tracing::warn;
 
+use crate::errors::endpoint_host;
+
 fn calculate_retry_delay(attempt: u32) -> Duration {
     let base_delay = 2u64.saturating_pow(attempt).min(30);
     let jitter: u64 = thread_rng().gen_range(0..500);
@@ -39,7 +41,10 @@ pub(crate) async fn retry_operation<T>(
         let delay = calculate_retry_delay(attempt);
         warn!(
             "Retriable error for {}, retrying in {:?} (attempt {}/{})",
-            context, delay, attempt, max_retries
+            endpoint_host(context),
+            delay,
+            attempt,
+            max_retries
         );
         sleep(delay).await;
     }

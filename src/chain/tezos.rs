@@ -12,6 +12,7 @@ use tracing::debug;
 
 use crate::chain::common::ContractTokenId;
 use crate::content::Options;
+use crate::errors::endpoint_host;
 use crate::ipfs::IpfsPinningProvider;
 use crate::types::StorageConfig;
 
@@ -73,7 +74,7 @@ impl crate::chain::NFTChainProcessor for TezosChainProcessor {
     type RpcClient = tezos_rpc::client::TezosRpc<TezosHttpClient>;
 
     async fn fetch_metadata(&self, token_uri: &str) -> anyhow::Result<Self::Metadata> {
-        debug!("Fetching metadata from {}", token_uri);
+        debug!("Fetching metadata from {}", endpoint_host(token_uri));
         let bytes = self.http_client.fetch(token_uri).await?;
         let metadata: NFTMetadata = serde_json::from_slice(&bytes)?;
         Ok(metadata)

@@ -6,6 +6,7 @@ use tokio::fs;
 
 use crate::chain::common::ContractTokenInfo;
 use crate::content::html::download_resource;
+use crate::httpclient::HttpClient;
 use crate::url::resolve_url;
 
 pub(crate) mod chan_unity;
@@ -22,13 +23,14 @@ const INFINITE_CONTENTMENT_BANKS: &[&str] = &[
 ];
 
 async fn capture_files(base: &str, dir: &Path, files: &[&str]) -> Result<()> {
+    let client = HttpClient::new();
     for file in files {
         let path = dir.join(file);
         if fs::try_exists(&path).await? {
             continue;
         }
         fs::create_dir_all(path.parent().expect("Bundle files have a parent directory")).await?;
-        let saved = download_resource(&format!("{base}/{file}"), &path).await?;
+        let saved = download_resource(&client, &format!("{base}/{file}"), &path).await?;
         anyhow::ensure!(saved == path, "Unexpected content for bundle file {file}");
     }
     Ok(())

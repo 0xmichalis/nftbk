@@ -11,6 +11,8 @@ use tracing::{debug, info, warn};
 use url::Url;
 
 use crate::envvar::ProcessEnv;
+use crate::errors::endpoint_host;
+use crate::httpclient::HttpClient;
 use crate::httpclient::fetch::try_fetch_response;
 use crate::httpclient::stream::stream_http_to_file;
 use crate::ipfs::config::IPFS_GATEWAYS;
@@ -110,9 +112,17 @@ pub(crate) fn strip_gateway_injected_markup(html: &str) -> String {
 }
 
 /// Fetch `absolute_url` (with IPFS gateway fallback) and stream it to `resource_path`.
-pub(crate) async fn download_resource(absolute_url: &str, resource_path: &Path) -> Result<PathBuf> {
-    debug!("Downloading HTML resource: {}", absolute_url);
-    let (response, _status) = try_fetch_response(absolute_url, IPFS_GATEWAYS, &ProcessEnv).await;
+pub(crate) async fn download_resource(
+    client: &HttpClient,
+    absolute_url: &str,
+    resource_path: &Path,
+) -> Result<PathBuf> {
+    debug!(
+        "Downloading HTML resource from {}",
+        endpoint_host(absolute_url)
+    );
+    let (response, _status) =
+        try_fetch_response(client, absolute_url, IPFS_GATEWAYS, &ProcessEnv).await;
     let response = response?;
     info!("Saving HTML resource at {}", resource_path.display());
     let saved = stream_http_to_file(response, resource_path).await?;
@@ -133,6 +143,7 @@ static STYLESHEET_URL: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 async fn download_stylesheet_resources(
+    client: &HttpClient,
     stylesheet_url: &str,
     stylesheet_path: &Path,
     seen: &mut HashSet<std::path::PathBuf>,
@@ -172,7 +183,10 @@ async fn download_stylesheet_resources(
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).await?;
         }
-        if download_resource(url.as_str(), &path).await.is_err() {
+        if download_resource(client, url.as_str(), &path)
+            .await
+            .is_err()
+        {
             warn!(
                 "Failed to download stylesheet resource at {}",
                 path.display()
@@ -290,6 +304,7 @@ pub async fn download_html_resources(
         resources
     };
 
+    let client = HttpClient::new();
     let mut downloaded_files = Vec::new();
     let mut stylesheets = HashSet::new();
     let mut stylesheet_dependencies = HashSet::new();
@@ -302,8 +317,12 @@ pub async fn download_html_resources(
         }
         if fs::try_exists(resource_path).await? {
             debug!("Resource already exists at {}", resource_path.display());
-        } else if let Err(e) = download_resource(absolute_url, resource_path).await {
-            warn!("Failed to download HTML resource {}: {}", absolute_url, e);
+        } else if let Err(e) = download_resource(&client, absolute_url, resource_path).await {
+            warn!(
+                "Failed to download HTML resource from {}: {}",
+                endpoint_host(absolute_url),
+                e
+            );
             continue;
         }
         downloaded_files.push(resource_path.clone());
@@ -313,6 +332,7 @@ pub async fn download_html_resources(
             && resource_path.extension().is_some_and(|ext| ext == "css")
             && stylesheets.insert(resource_path)
             && let Err(error) = download_stylesheet_resources(
+                &client,
                 absolute_url,
                 resource_path,
                 &mut stylesheet_dependencies,
@@ -367,8 +387,12 @@ pub async fn download_html_resources(
                 }
                 if fs::try_exists(&found_path).await? {
                     debug!("Resource already exists at {}", found_path.display());
-                } else if let Err(e) = download_resource(&abs_url, &found_path).await {
-                    warn!("Failed to download HTML resource {}: {}", abs_url, e);
+                } else if let Err(e) = download_resource(&client, &abs_url, &found_path).await {
+                    warn!(
+                        "Failed to download HTML resource from {}: {}",
+                        endpoint_host(&abs_url),
+                        e
+                    );
                     continue;
                 }
                 to_process.push(found_path);

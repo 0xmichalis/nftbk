@@ -12,6 +12,7 @@ use crate::chain::NFTChainProcessor;
 use crate::chain::common::ContractTokenId;
 use crate::chain::evm::EvmChainProcessor;
 use crate::chain::tezos::TezosChainProcessor;
+use crate::httpclient::HttpClient;
 use crate::ipfs::url::extract_ipfs_cid;
 use crate::server::AppState;
 use crate::server::database::r#trait::Progress;
@@ -50,6 +51,16 @@ pub fn new_item(backup_id: &str, nft: Nft) -> Item {
 }
 
 pub async fn observe(state: &AppState, claim: &Claim, item: &mut Item) -> Result<()> {
+    let client = HttpClient::new().with_max_retries(state.max_content_request_retries);
+    observe_item(state, claim, item, &client).await
+}
+
+async fn observe_item(
+    state: &AppState,
+    claim: &Claim,
+    item: &mut Item,
+    client: &HttpClient,
+) -> Result<()> {
     let rpc = state
         .chain_config
         .0
@@ -62,11 +73,11 @@ pub async fn observe(state: &AppState, claim: &Claim, item: &mut Item) -> Result
     };
     if item.nft.chain_id.starts_with("tezos:") {
         let processor = TezosChainProcessor::new(rpc, storage, state.max_content_request_retries)?;
-        observe_with(state, claim, item, &processor).await
+        observe_with(state, claim, item, &processor, client).await
     } else {
         let processor =
             EvmChainProcessor::new(rpc, storage, state.max_content_request_retries).await?;
-        observe_with(state, claim, item, &processor).await
+        observe_with(state, claim, item, &processor, client).await
     }
 }
 
@@ -75,6 +86,7 @@ async fn observe_with<C>(
     claim: &Claim,
     item: &mut Item,
     processor: &C,
+    client: &HttpClient,
 ) -> Result<()>
 where
     C: NFTChainProcessor<ContractTokenId = ContractTokenId>,
@@ -86,7 +98,7 @@ where
     )
     .await
     .context("NFT RPC observation timed out")??;
-    let raw = processor.http_client().fetch(&uri).await?;
+    let raw = client.fetch(&uri).await?;
     let metadata: C::Metadata = serde_json::from_slice(&raw)?;
     let blob = state.storage.put(state.db.as_ref(), claim, &raw).await?;
     item.metadata_uri = Some(uri.clone());
@@ -149,6 +161,7 @@ pub async fn capture(state: &AppState, claim: &Claim) -> Result<()> {
         .iter()
         .any(|o| matches!(o, OutputRequest::Archive { .. }));
     let staging = state.storage.stage(claim).await?;
+    let client = HttpClient::new().with_max_retries(state.max_content_request_retries);
     for item in &mut items {
         if state.shutdown_flag.load(Ordering::SeqCst) {
             bail!("Server is shutting down");
@@ -157,7 +170,7 @@ pub async fn capture(state: &AppState, claim: &Claim) -> Result<()> {
             continue;
         }
         if item.metadata_sha256.is_none() {
-            if let Err(error) = observe(state, claim, item).await {
+            if let Err(error) = observe_item(state, claim, item, &client).await {
                 item.state = State::Failed;
                 item.error = Some(failure(
                     "metadata_capture_failed",
@@ -187,20 +200,12 @@ pub async fn capture(state: &AppState, claim: &Claim) -> Result<()> {
                 };
                 continue;
             }
-            let Some(uri) = asset.source_uri.as_deref() else {
+            if asset.source_uri.is_none() {
                 continue;
-            };
+            }
             let root = staging.join(&item.id).join(index.to_string());
-            let result = download_asset(
-                state,
-                claim,
-                &item.nft,
-                asset,
-                uri.to_string(),
-                &root,
-                index,
-            )
-            .await;
+            let result =
+                download_asset(state, claim, &client, &item.nft, asset, &root, index).await;
             match result {
                 Ok((primary, dependencies)) => {
                     *asset = primary;
@@ -281,17 +286,16 @@ pub async fn capture(state: &AppState, claim: &Claim) -> Result<()> {
 async fn download_asset(
     state: &AppState,
     claim: &Claim,
+    client: &HttpClient,
     nft: &Nft,
     asset: &Asset,
-    uri: String,
     root: &Path,
     index: usize,
 ) -> Result<(Asset, Vec<Asset>)> {
-    let client =
-        crate::httpclient::HttpClient::new().with_max_retries(state.max_content_request_retries);
+    let uri = asset.source_uri.as_deref().context("Asset URI missing")?;
     let primary = client
         .fetch_and_write(
-            &uri,
+            uri,
             &token(nft),
             root,
             crate::content::Options {
@@ -304,7 +308,7 @@ async fn download_asset(
         )
         .await?;
     if matches!(asset.role.as_str(), "animation" | "artifact") {
-        crate::content::extra::fetch_and_write_extra(&token(nft), root, Some(&uri)).await?;
+        crate::content::extra::fetch_and_write_extra(&token(nft), root, Some(uri)).await?;
     }
     let content_root = root.join(nft.directory());
     let mut paths = files(&content_root).await?;
@@ -379,14 +383,13 @@ pub async fn quote(state: &AppState, claim: &Claim) -> Result<()> {
     let context = state.db.context(claim).await?;
     let existing: Vec<Item> = serde_json::from_value(context["items"].clone())?;
     let mut plan = vec![];
-    let client =
-        crate::httpclient::HttpClient::new().with_max_retries(state.max_content_request_retries);
+    let client = HttpClient::new().with_max_retries(state.max_content_request_retries);
     for nft in &specification.nfts {
         let mut item = if let Some(item) = existing.iter().find(|i| i.nft == *nft) {
             item.clone()
         } else {
             let mut item = new_item("", nft.clone());
-            observe(state, claim, &mut item).await?;
+            observe_item(state, claim, &mut item, &client).await?;
             item
         };
         for asset in &mut item.assets {
