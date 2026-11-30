@@ -68,7 +68,7 @@ impl HttpClient {
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(30))
             .timeout(Duration::from_secs(300))
-            // Backups fetch sequentially within a job, so one idle socket per origin suffices.
+            // Keep idle connections bounded independently of in-flight requests.
             .pool_max_idle_per_host(1)
             .no_proxy()
             .dns_resolver(Arc::new(PublicResolver))
