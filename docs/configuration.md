@@ -76,6 +76,55 @@ verification_key = "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----\n"
 The server also accepts a static bearer token from `NFTBK_AUTH_TOKEN`.
 Set the same variable for the CLI when connecting with that token.
 
+## Backup status WebSocket
+
+WebSockets are off by default. To enable them, configure API authentication
+and set `NFTBK_WEBSOCKET_ORIGINS` to a comma-separated list of exact browser
+origins, or repeat the `--websocket-origin` flag. HTTP origins are only
+allowed on loopback for development. Do not include a trailing slash,
+a path, whitespace, or a wildcard.
+
+```sh
+NFTBK_WEBSOCKET_ORIGINS=https://app.example.com
+```
+
+Use a TLS reverse proxy that supports WebSocket upgrades and forwards
+`Origin` and `Sec-WebSocket-Protocol` to nftbk. Do not log the request's
+subprotocol header or the ticket response body; they contain credentials.
+For browser apps with a separate Content Security Policy, allow the nftbk
+`wss:` host in `connect-src`. A trusted application's HTTP proxy can forward
+the ticket request using its existing per-user bearer authentication without
+giving the browser an nftbk bearer token. WebSocket traffic goes to nftbk,
+not to that HTTP proxy.
+
+### Browser protocol
+
+1. Using an authenticated HTTP client,
+   post `{"origin":"https://app.example.com"}`
+   to `/v2/backups/{id}/events/ticket`. The origin must match the browser's
+   `window.location.origin` and the server's allowlist. The response is
+   `201 Created` with `{"ticket":"...","expires_in":30}` and `Cache-Control:
+   no-store`. The grant is bound to the authenticated owner, backup, and
+   origin. It can be reused for that scope until expiry; it is not single-use.
+2. Connect to `wss://<nftbk-host>/v2/backups/{id}/events` and offer the
+   `nftbk.backup-status.v1` and `ticket.<ticket>` subprotocols. Never place the
+   ticket in the URL. nftbk validates the ticket before upgrading the
+   connection and selects only `nftbk.backup-status.v1` in the response.
+3. The read-only stream sends a current snapshot and then changes. A frame
+   has `type: "backup.status"`, `backup_id`, `state`, `nft_count`,
+   `captured_count`, `failed_count`, and `outputs_revision`. Refresh the
+   authoritative REST representation when the frame arrives.
+   `outputs_revision` also changes as linked archives or pin sets are added
+   or change state, even when the parent backup does not change.
+4. Keep normal REST reads available if the WebSocket is unavailable. If
+   reconnecting, back off and request a fresh ticket. There is no event
+   replay: each connection starts with the latest snapshot.
+
+A session is limited to five minutes and the server pings idle connections
+to detect disconnects. Each server process admits up to 32 sessions and
+checks durable status every three seconds. Updates are snapshots, so
+intermediate states between checks may be skipped.
+
 ## IPFS pinning
 
 Content can be pinned through multiple providers. Both the

@@ -25,7 +25,7 @@ alloy-sol-types = "1.7.3"
 anyhow = "1.0"
 async-compression = { version = "0.4", features = ["tokio", "futures-io", "gzip"] }
 async-trait = "0.1.88"
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 base64 = "0.21"
 bs58 = "0.5"
 chrono = { version = "0.4.39", features = ["serde"] }
@@ -77,6 +77,7 @@ cargo-husky = { version = "1", default-features = false, features = ["user-hooks
 p256 = { version = "0.14", features = ["pkcs8"] }
 tempfile = "3.8"
 tokio-test = "0.4"
+tokio-tungstenite = "0.28"
 tower = { version = "0.4", features = ["util"] }
 wiremock = "0.6"
 

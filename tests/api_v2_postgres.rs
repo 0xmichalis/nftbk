@@ -1516,3 +1516,186 @@ async fn expires_unpaid_reservations_without_releasing_uncertain_settlements() {
     assert_eq!(deletion.operation.target_id, ids[0]);
     database.close().await;
 }
+
+#[tokio::test]
+#[ignore = "Requires isolated PostgreSQL; run with NFTBK_INTEGRATION_DATABASE_URL"]
+async fn streams_owner_scoped_backup_and_archive_status_without_exposing_ticket_or_output_details()
+{
+    use axum::http::header;
+    use futures_util::StreamExt;
+    use josekit::jws::{ES256, JwsHeader};
+    use josekit::jwt::{JwtPayload, encode_with_signer};
+    use nftbk::server::auth::jwt::JwtCredential;
+    use nftbk::server::router::build_router_with_websocket_origins;
+    use p256::ecdsa::SigningKey;
+    use p256::pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding};
+    use std::time::{Duration, SystemTime};
+    use tokio_tungstenite::tungstenite::{Error as WsError, client::IntoClientRequest};
+
+    const ORIGIN: &str = "https://app.example";
+    const OTHER_ORIGIN: &str = "https://another.example";
+    const PROTOCOL: &str = "nftbk.backup-status.v1";
+    let test = TestDatabase::new(false).await;
+    let base = tempfile::tempdir().unwrap();
+    let signing = SigningKey::from_slice(&[7u8; 32]).unwrap();
+    let public_pem = signing
+        .verifying_key()
+        .to_public_key_pem(LineEnding::LF)
+        .unwrap();
+    let private_pem = signing.to_pkcs8_pem(LineEnding::LF).unwrap();
+    let signer = ES256.signer_from_pem(private_pem.as_bytes()).unwrap();
+    let auth = |subject: &str| {
+        let mut payload = JwtPayload::new();
+        payload.set_issuer("test");
+        payload.set_subject(subject);
+        payload.set_audience(vec!["api"]);
+        payload.set_expires_at(&(SystemTime::now() + Duration::from_secs(60)));
+        let mut header = JwsHeader::new();
+        header.set_algorithm("ES256");
+        encode_with_signer(&payload, &header, &signer).unwrap()
+    };
+    let alice = test
+        .db
+        .owner(&Principal {
+            issuer: "test".into(),
+            subject: "alice".into(),
+        })
+        .await
+        .unwrap();
+    let bob = test
+        .db
+        .owner(&Principal {
+            issuer: "test".into(),
+            subject: "bob".into(),
+        })
+        .await
+        .unwrap();
+    let backup = create_for_owner(&test.db, &alice, specification(), vec![]).await;
+    let other = create_for_owner(&test.db, &bob, specification(), vec![]).await;
+    let mut app_state = state(&test.db, base.path(), "https://rpc.example");
+    app_state.jwt_credentials = Arc::new(vec![JwtCredential {
+        issuer: "test".into(),
+        audience: "api".into(),
+        verification_key: public_pem,
+    }]);
+    let app =
+        build_router_with_websocket_origins(app_state, vec![ORIGIN.into(), OTHER_ORIGIN.into()])
+            .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let api = reqwest::Client::new();
+    let ticket_uri = format!("http://{addr}/v2/backups/{}/events/ticket", backup.id);
+    assert_eq!(
+        api.post(&ticket_uri)
+            .json(&json!({"origin": ORIGIN}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED,
+    );
+    assert_eq!(
+        api.post(&ticket_uri)
+            .bearer_auth(auth("bob"))
+            .json(&json!({"origin": ORIGIN}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND,
+    );
+    let response = api
+        .post(&ticket_uri)
+        .bearer_auth(auth("alice"))
+        .json(&json!({"origin": ORIGIN}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let issued: Value = response.json().await.unwrap();
+    assert_eq!(issued["expires_in"], 30);
+    let ticket = issued["ticket"].as_str().unwrap();
+
+    let upgrade = |backup_id: &str, origin: &str, ticket: &str| {
+        let mut request = format!("ws://{addr}/v2/backups/{backup_id}/events")
+            .into_client_request()
+            .unwrap();
+        let headers = request.headers_mut();
+        headers.insert(header::ORIGIN, origin.parse().unwrap());
+        headers.insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            format!("{PROTOCOL}, ticket.{ticket}").parse().unwrap(),
+        );
+        tokio_tungstenite::connect_async(request)
+    };
+    for (id, origin) in [(&other.id, ORIGIN), (&backup.id, OTHER_ORIGIN)] {
+        assert_matches!(
+            upgrade(id, origin, ticket).await,
+            Err(WsError::Http(response)) if response.status() == StatusCode::UNAUTHORIZED
+        );
+    }
+
+    let (mut socket, handshake) = upgrade(&backup.id, ORIGIN, ticket).await.unwrap();
+    assert_eq!(
+        handshake.headers()[header::SEC_WEBSOCKET_PROTOCOL],
+        PROTOCOL
+    );
+    let frame = tokio::time::timeout(Duration::from_secs(5), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let initial: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+    assert_eq!(initial["type"], "backup.status");
+    assert_eq!(initial["backup_id"], backup.id);
+    assert_eq!(initial["state"], "queued");
+    assert_eq!(initial["nft_count"], 1);
+    let fields = initial.as_object().unwrap();
+    assert_eq!(fields.len(), 7);
+    assert!(!fields.contains_key("archives"));
+
+    // Change only an output while the parent state remains unchanged.
+    sqlx::query("UPDATE archives SET state='running' WHERE backup_id=$1::text::uuid")
+        .bind(&backup.id)
+        .execute(&test.db.pool)
+        .await
+        .unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(7), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let changed: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+    assert_eq!(changed["state"], initial["state"]);
+    assert_eq!(changed["backup_id"], initial["backup_id"]);
+    assert_ne!(changed["outputs_revision"], initial["outputs_revision"]);
+
+    socket.close(None).await.unwrap();
+    let rest: Backup = api
+        .get(format!("http://{addr}/v2/backups/{}", backup.id))
+        .bearer_auth(auth("alice"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rest.archives[0].state, State::Running);
+    let (mut reconnect, _) = upgrade(&backup.id, ORIGIN, ticket).await.unwrap();
+    let snapshot = tokio::time::timeout(Duration::from_secs(5), reconnect.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(snapshot.to_text().unwrap()).unwrap(),
+        changed
+    );
+    reconnect.close(None).await.unwrap();
+    server.abort();
+    test.close().await;
+}

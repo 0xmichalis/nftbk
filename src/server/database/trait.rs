@@ -168,6 +168,9 @@ pub trait Database: Send + Sync {
     async fn owner(&self, principal: &Principal) -> Result<String>;
     async fn archive_storage(&self, owner: &str, id: &str) -> Result<String>;
     async fn get(&self, resource: Resource, owner: &str, id: &str) -> Result<Option<Document>>;
+    async fn backup_status(&self, owner: &str, id: &str) -> Result<Option<Document>> {
+        self.get(Resource::Backup, owner, id).await
+    }
     async fn list(
         &self,
         resource: Resource,
