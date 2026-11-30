@@ -228,7 +228,10 @@ impl crate::chain::NFTChainProcessor for EvmChainProcessor {
     type RpcClient = EvmProvider;
 
     async fn fetch_metadata(&self, token_uri: &str) -> anyhow::Result<Self::Metadata> {
-        debug!("Fetching metadata from {}", token_uri);
+        debug!(
+            "Fetching metadata from {}",
+            crate::errors::endpoint_host(token_uri)
+        );
         let bytes = self.http_client.fetch(token_uri).await?;
         let metadata: NFTMetadata = serde_json::from_slice(&bytes)?;
         Ok(metadata)

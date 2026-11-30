@@ -2,32 +2,11 @@ use reqwest::{Method, header::CONTENT_LENGTH};
 use tracing::{info, warn};
 
 use crate::envvar::Env;
+use crate::errors::endpoint_host;
 use crate::ipfs::config::IpfsGatewayConfig;
 use crate::ipfs::url::{GatewayUrl, generate_url_for_gateways};
 
-async fn send_request(
-    method: Method,
-    url: &str,
-    bearer_token: Option<String>,
-) -> anyhow::Result<reqwest::Response> {
-    super::HttpClient::new()
-        .send_request(method, url, bearer_token)
-        .await
-}
-
-pub(crate) async fn fetch_url(
-    url: &str,
-    bearer_token: Option<String>,
-) -> anyhow::Result<reqwest::Response> {
-    send_request(Method::GET, url, bearer_token).await
-}
-
-pub(crate) async fn head_url(
-    url: &str,
-    bearer_token: Option<String>,
-) -> anyhow::Result<reqwest::Response> {
-    send_request(Method::HEAD, url, bearer_token).await
-}
+use super::HttpClient;
 
 /// Bearer token of the gateway that `url` points at, if it is one of the
 /// configured gateways and has a resolvable token.
@@ -38,11 +17,12 @@ fn bearer_token_for(url: &str, gateways: &[IpfsGatewayConfig], env: &dyn Env) ->
         .and_then(|gw| gw.bearer_token)
 }
 
-pub(crate) fn create_http_error(status: reqwest::StatusCode, url: &str) -> anyhow::Error {
-    anyhow::anyhow!("HTTP error: status {status} from {url}")
+pub(crate) fn create_http_error(status: reqwest::StatusCode) -> anyhow::Error {
+    anyhow::anyhow!("HTTP error: status {status} from [redacted URL]")
 }
 
 pub(crate) async fn try_fetch_response(
+    client: &HttpClient,
     url: &str,
     gateways: &[IpfsGatewayConfig],
     env: &dyn Env,
@@ -50,36 +30,36 @@ pub(crate) async fn try_fetch_response(
     anyhow::Result<reqwest::Response>,
     Option<reqwest::StatusCode>,
 ) {
-    match fetch_url(url, bearer_token_for(url, gateways, env)).await {
+    match client
+        .send_request(Method::GET, url, bearer_token_for(url, gateways, env))
+        .await
+    {
         Ok(response) => {
             let status = response.status();
             if status.is_success() {
                 (Ok(response), Some(status))
             } else {
-                let error = create_http_error(status, url);
-                match retry_with_gateways(url, error, gateways, env).await {
+                let error = create_http_error(status);
+                match retry_with_gateways(client, url, error, gateways, env).await {
                     Ok(alt_response) => {
                         let alt_status = alt_response.status();
                         if alt_status.is_success() {
                             (Ok(alt_response), Some(alt_status))
                         } else {
-                            (
-                                Err(create_http_error(alt_status, alt_response.url().as_str())),
-                                Some(alt_status),
-                            )
+                            (Err(create_http_error(alt_status)), Some(alt_status))
                         }
                     }
                     Err(gateway_err) => (Err(gateway_err), Some(status)),
                 }
             }
         }
-        Err(e) => match retry_with_gateways(url, e, gateways, env).await {
+        Err(e) => match retry_with_gateways(client, url, e, gateways, env).await {
             Ok(response) => {
                 let status = response.status();
                 if status.is_success() {
                     (Ok(response), Some(status))
                 } else {
-                    (Err(create_http_error(status, url)), Some(status))
+                    (Err(create_http_error(status)), Some(status))
                 }
             }
             Err(gateway_err) => (Err(gateway_err), None),
@@ -92,6 +72,7 @@ pub(crate) async fn try_fetch_response(
 /// The original error is logged for context and returned if no gateway
 /// succeeds.
 async fn retry_with_gateways_with_method(
+    client: &HttpClient,
     url: &str,
     original_error: anyhow::Error,
     gateways: &[IpfsGatewayConfig],
@@ -102,7 +83,8 @@ async fn retry_with_gateways_with_method(
         Some(urls) => {
             warn!(
                 "IPFS gateway error for {}, retrying with other gateways: {}",
-                url, original_error
+                endpoint_host(url),
+                original_error
             );
             urls
         }
@@ -120,22 +102,33 @@ async fn retry_with_gateways_with_method(
         bearer_token,
     } in alternative_gateways
     {
-        match send_request(method.clone(), &new_url, bearer_token).await {
+        match client
+            .send_request(method.clone(), &new_url, bearer_token)
+            .await
+        {
             Ok(response) => {
                 let status = response.status();
                 if status.is_success() {
                     info!(
                         "Received successful response from alternative IPFS gateway: {} (status: {})",
-                        new_url, status
+                        endpoint_host(&new_url),
+                        status
                     );
                     return Ok(response);
                 } else {
-                    warn!("Alternative IPFS gateway {new_url} failed: {status}");
-                    fallback_errors.push(create_http_error(status, &new_url).to_string());
+                    warn!(
+                        "Alternative IPFS gateway {} failed: {status}",
+                        endpoint_host(&new_url)
+                    );
+                    fallback_errors.push(create_http_error(status).to_string());
                 }
             }
             Err(err) => {
-                warn!("Failed to fetch from IPFS gateway {}: {}", new_url, err);
+                warn!(
+                    "Failed to fetch from IPFS gateway {}: {}",
+                    endpoint_host(&new_url),
+                    err
+                );
                 fallback_errors.push(format!("{err:#}"));
             }
         }
@@ -152,41 +145,48 @@ async fn retry_with_gateways_with_method(
 }
 
 pub(crate) async fn retry_with_gateways(
+    client: &HttpClient,
     url: &str,
     original_error: anyhow::Error,
     gateways: &[IpfsGatewayConfig],
     env: &dyn Env,
 ) -> anyhow::Result<reqwest::Response> {
-    retry_with_gateways_with_method(url, original_error, gateways, Method::GET, env).await
+    retry_with_gateways_with_method(client, url, original_error, gateways, Method::GET, env).await
 }
 
 async fn try_get_content_length(
+    client: &HttpClient,
     url: &str,
     gateways: &[IpfsGatewayConfig],
     env: &dyn Env,
 ) -> (anyhow::Result<u64>, Option<reqwest::StatusCode>) {
     info!(
         "HEAD denied for {}; falling back to GET for size estimation",
-        url
+        endpoint_host(url)
     );
-    match fetch_url(url, bearer_token_for(url, gateways, env)).await {
+    match client
+        .send_request(Method::GET, url, bearer_token_for(url, gateways, env))
+        .await
+    {
         Ok(response) => {
             let status = response.status();
             if status.is_success() {
                 if let Some(len) = extract_content_length(&response) {
                     (Ok(len), Some(status))
                 } else {
-                    (
-                        Err(anyhow::anyhow!(
-                            "GET response missing Content-Length for {}",
-                            url
-                        )),
-                        Some(status),
-                    )
+                    (Err(missing_content_length(Method::GET)), Some(status))
                 }
             } else {
-                let error = create_http_error(status, url);
-                match retry_with_gateways_with_method(url, error, gateways, Method::GET, env).await
+                let error = create_http_error(status);
+                match retry_with_gateways_with_method(
+                    client,
+                    url,
+                    error,
+                    gateways,
+                    Method::GET,
+                    env,
+                )
+                .await
                 {
                     Ok(alt_response) => {
                         let alt_status = alt_response.status();
@@ -194,47 +194,38 @@ async fn try_get_content_length(
                             if let Some(len) = extract_content_length(&alt_response) {
                                 (Ok(len), Some(alt_status))
                             } else {
-                                (
-                                    Err(anyhow::anyhow!(
-                                        "GET response missing Content-Length for {}",
-                                        alt_response.url()
-                                    )),
-                                    Some(alt_status),
-                                )
+                                (Err(missing_content_length(Method::GET)), Some(alt_status))
                             }
                         } else {
-                            (
-                                Err(create_http_error(alt_status, alt_response.url().as_str())),
-                                Some(alt_status),
-                            )
+                            (Err(create_http_error(alt_status)), Some(alt_status))
                         }
                     }
                     Err(gateway_err) => (Err(gateway_err), Some(status)),
                 }
             }
         }
-        Err(e) => match retry_with_gateways_with_method(url, e, gateways, Method::GET, env).await {
+        Err(e) => match retry_with_gateways_with_method(client, url, e, gateways, Method::GET, env)
+            .await
+        {
             Ok(response) => {
                 let status = response.status();
                 if status.is_success() {
                     if let Some(len) = extract_content_length(&response) {
                         (Ok(len), Some(status))
                     } else {
-                        (
-                            Err(anyhow::anyhow!(
-                                "GET response missing Content-Length for {}",
-                                response.url()
-                            )),
-                            Some(status),
-                        )
+                        (Err(missing_content_length(Method::GET)), Some(status))
                     }
                 } else {
-                    (Err(create_http_error(status, url)), Some(status))
+                    (Err(create_http_error(status)), Some(status))
                 }
             }
             Err(gateway_err) => (Err(gateway_err), None),
         },
     }
+}
+
+fn missing_content_length(method: Method) -> anyhow::Error {
+    anyhow::anyhow!("{method} response missing Content-Length for [redacted URL]")
 }
 
 fn extract_content_length(response: &reqwest::Response) -> Option<u64> {
@@ -250,30 +241,36 @@ fn extract_content_length(response: &reqwest::Response) -> Option<u64> {
 /// back to alternate IPFS gateways when available. Returns the parsed byte size
 /// and the HTTP status code (if any) encountered while probing.
 pub(crate) async fn try_head_content_length(
+    client: &HttpClient,
     url: &str,
     gateways: &[IpfsGatewayConfig],
     env: &dyn Env,
 ) -> (anyhow::Result<u64>, Option<reqwest::StatusCode>) {
-    match head_url(url, bearer_token_for(url, gateways, env)).await {
+    match client
+        .send_request(Method::HEAD, url, bearer_token_for(url, gateways, env))
+        .await
+    {
         Ok(response) => {
             let status = response.status();
             if status.is_success() {
                 if let Some(len) = extract_content_length(&response) {
                     (Ok(len), Some(status))
                 } else {
-                    (
-                        Err(anyhow::anyhow!(
-                            "HEAD response missing Content-Length for {}",
-                            url
-                        )),
-                        Some(status),
-                    )
+                    (Err(missing_content_length(Method::HEAD)), Some(status))
                 }
             } else if status == reqwest::StatusCode::FORBIDDEN {
-                return try_get_content_length(url, gateways, env).await;
+                return try_get_content_length(client, url, gateways, env).await;
             } else {
-                let error = create_http_error(status, url);
-                match retry_with_gateways_with_method(url, error, gateways, Method::HEAD, env).await
+                let error = create_http_error(status);
+                match retry_with_gateways_with_method(
+                    client,
+                    url,
+                    error,
+                    gateways,
+                    Method::HEAD,
+                    env,
+                )
+                .await
                 {
                     Ok(alt_response) => {
                         let alt_status = alt_response.status();
@@ -281,22 +278,14 @@ pub(crate) async fn try_head_content_length(
                             if let Some(len) = extract_content_length(&alt_response) {
                                 (Ok(len), Some(alt_status))
                             } else {
-                                (
-                                    Err(anyhow::anyhow!(
-                                        "HEAD response missing Content-Length for {}",
-                                        alt_response.url()
-                                    )),
-                                    Some(alt_status),
-                                )
+                                (Err(missing_content_length(Method::HEAD)), Some(alt_status))
                             }
                         } else if alt_status == reqwest::StatusCode::FORBIDDEN {
                             let fallback_url = alt_response.url().to_string();
-                            return try_get_content_length(&fallback_url, gateways, env).await;
+                            return try_get_content_length(client, &fallback_url, gateways, env)
+                                .await;
                         } else {
-                            (
-                                Err(create_http_error(alt_status, alt_response.url().as_str())),
-                                Some(alt_status),
-                            )
+                            (Err(create_http_error(alt_status)), Some(alt_status))
                         }
                     }
                     Err(gateway_err) => (Err(gateway_err), Some(status)),
@@ -304,26 +293,21 @@ pub(crate) async fn try_head_content_length(
             }
         }
         Err(e) => {
-            match retry_with_gateways_with_method(url, e, gateways, Method::HEAD, env).await {
+            match retry_with_gateways_with_method(client, url, e, gateways, Method::HEAD, env).await
+            {
                 Ok(response) => {
                     let status = response.status();
                     if status.is_success() {
                         if let Some(len) = extract_content_length(&response) {
                             (Ok(len), Some(status))
                         } else {
-                            (
-                                Err(anyhow::anyhow!(
-                                    "HEAD response missing Content-Length for {}",
-                                    response.url()
-                                )),
-                                Some(status),
-                            )
+                            (Err(missing_content_length(Method::HEAD)), Some(status))
                         }
                     } else if status == reqwest::StatusCode::FORBIDDEN {
                         let fallback_url = response.url().to_string();
-                        return try_get_content_length(&fallback_url, gateways, env).await;
+                        return try_get_content_length(client, &fallback_url, gateways, env).await;
                     } else {
-                        (Err(create_http_error(status, url)), Some(status))
+                        (Err(create_http_error(status)), Some(status))
                     }
                 }
                 Err(gateway_err) => (Err(gateway_err), None),
@@ -335,6 +319,8 @@ pub(crate) async fn try_head_content_length(
 #[cfg(test)]
 mod try_get_content_length_tests {
     use std::collections::HashMap;
+
+    use super::HttpClient;
 
     use crate::ipfs::config::{IpfsGatewayConfig, IpfsGatewayType};
     use wiremock::{
@@ -365,7 +351,8 @@ mod try_get_content_length_tests {
             .mount(&mock_server)
             .await;
 
-        let (res, status) = super::try_get_content_length(&url, &[], &HashMap::new()).await;
+        let (res, status) =
+            super::try_get_content_length(&HttpClient::new(), &url, &[], &HashMap::new()).await;
         assert_eq!(status, Some(reqwest::StatusCode::OK));
         assert_eq!(res.unwrap(), 1234);
     }
@@ -391,8 +378,13 @@ mod try_get_content_length_tests {
 
         let gateways = vec![gw(&server_a.uri()), gw(&server_b.uri())];
 
-        let (res, status) =
-            super::try_get_content_length(&original_url, &gateways, &HashMap::new()).await;
+        let (res, status) = super::try_get_content_length(
+            &HttpClient::new(),
+            &original_url,
+            &gateways,
+            &HashMap::new(),
+        )
+        .await;
         assert_eq!(status, Some(reqwest::StatusCode::OK));
         assert_eq!(res.unwrap(), 4096);
     }
@@ -401,6 +393,8 @@ mod try_get_content_length_tests {
 #[cfg(test)]
 mod try_fetch_response_tests {
     use std::collections::HashMap;
+
+    use super::HttpClient;
 
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
@@ -440,8 +434,13 @@ mod try_fetch_response_tests {
             .await;
 
         let url = format!("{}{content_path}", origin.uri());
-        let (result, status) =
-            super::try_fetch_response(&url, &[gw(&fallback.uri())], &HashMap::new()).await;
+        let (result, status) = super::try_fetch_response(
+            &HttpClient::new(),
+            &url,
+            &[gw(&fallback.uri())],
+            &HashMap::new(),
+        )
+        .await;
         assert_eq!(status, Some(reqwest::StatusCode::NOT_FOUND));
         let message = format!("{:#}", result.unwrap_err());
         assert!(message.contains("404 Not Found"));
@@ -466,7 +465,8 @@ mod try_fetch_response_tests {
         let mut primary = gw(&mock_server.uri());
         primary.bearer_token_env = Some("NFTBK_TEST_PRIMARY_GW_TOKEN");
 
-        let (res, status) = super::try_fetch_response(&url, &[primary], &env).await;
+        let (res, status) =
+            super::try_fetch_response(&HttpClient::new(), &url, &[primary], &env).await;
         assert_eq!(status, Some(reqwest::StatusCode::OK));
         assert!(res.is_ok());
     }
@@ -483,7 +483,8 @@ mod try_fetch_response_tests {
             .mount(&mock_server)
             .await;
 
-        let (res, status) = super::try_fetch_response(&url, &[], &HashMap::new()).await;
+        let (res, status) =
+            super::try_fetch_response(&HttpClient::new(), &url, &[], &HashMap::new()).await;
         assert!(status.is_some());
         assert_eq!(status.unwrap(), reqwest::StatusCode::OK);
         assert!(res.is_ok());
@@ -504,7 +505,8 @@ mod try_fetch_response_tests {
             .mount(&mock_server)
             .await;
 
-        let (res, status) = super::try_fetch_response(&url, &[], &HashMap::new()).await;
+        let (res, status) =
+            super::try_fetch_response(&HttpClient::new(), &url, &[], &HashMap::new()).await;
         assert!(status.is_some());
         assert_eq!(status.unwrap(), reqwest::StatusCode::NOT_FOUND);
         assert!(res.is_err());
@@ -525,7 +527,8 @@ mod try_fetch_response_tests {
             .mount(&mock_server)
             .await;
 
-        let (res, status) = super::try_fetch_response(&url, &[], &HashMap::new()).await;
+        let (res, status) =
+            super::try_fetch_response(&HttpClient::new(), &url, &[], &HashMap::new()).await;
         assert!(status.is_some());
         assert_eq!(status.unwrap(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
         assert!(res.is_err());
@@ -560,8 +563,13 @@ mod try_fetch_response_tests {
         let gateways = vec![gw(&server_a.uri()), gw(&server_b.uri())];
 
         // Act
-        let (res, status) =
-            super::try_fetch_response(&original_url, &gateways, &HashMap::new()).await;
+        let (res, status) = super::try_fetch_response(
+            &HttpClient::new(),
+            &original_url,
+            &gateways,
+            &HashMap::new(),
+        )
+        .await;
 
         // Assert
         assert!(res.is_ok());
@@ -590,8 +598,13 @@ mod try_fetch_response_tests {
         let gateways = vec![gw(dead_gateway_base), gw(&server_b.uri())];
 
         // Act
-        let (res, status) =
-            super::try_fetch_response(&original_url, &gateways, &HashMap::new()).await;
+        let (res, status) = super::try_fetch_response(
+            &HttpClient::new(),
+            &original_url,
+            &gateways,
+            &HashMap::new(),
+        )
+        .await;
 
         // Assert
         assert!(res.is_ok());
@@ -604,6 +617,8 @@ mod try_fetch_response_tests {
 #[cfg(test)]
 mod retry_with_gateways_tests {
     use std::collections::HashMap;
+
+    use super::HttpClient;
 
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
@@ -651,6 +666,7 @@ mod retry_with_gateways_tests {
 
         // Act
         let res = super::retry_with_gateways(
+            &HttpClient::new(),
             &original_url,
             anyhow::anyhow!("orig err"),
             &gateways,
@@ -696,6 +712,7 @@ mod retry_with_gateways_tests {
 
         // Act
         let res = super::retry_with_gateways(
+            &HttpClient::new(),
             &original_url,
             anyhow::anyhow!("orig err"),
             &gateways,
@@ -736,6 +753,7 @@ mod retry_with_gateways_tests {
 
         // Act
         let res = super::retry_with_gateways(
+            &HttpClient::new(),
             &original_url,
             anyhow::anyhow!("orig err"),
             &gateways,
@@ -781,6 +799,7 @@ mod retry_with_gateways_tests {
 
         // Act
         let res = super::retry_with_gateways(
+            &HttpClient::new(),
             &original_url,
             anyhow::anyhow!("orig err"),
             &gateways,
@@ -804,9 +823,14 @@ mod retry_with_gateways_tests {
         let gateways = vec![gw("https://ipfs.io")];
 
         // Act
-        let res =
-            super::retry_with_gateways(non_ipfs_url, original_error, &gateways, &HashMap::new())
-                .await;
+        let res = super::retry_with_gateways(
+            &HttpClient::new(),
+            non_ipfs_url,
+            original_error,
+            &gateways,
+            &HashMap::new(),
+        )
+        .await;
 
         // Assert: should return the original error without trying IPFS gateways
         assert!(res.is_err());
@@ -816,7 +840,10 @@ mod retry_with_gateways_tests {
 }
 
 #[cfg(test)]
-mod fetch_url_tests {
+mod send_request_tests {
+    use reqwest::Method;
+
+    use super::HttpClient;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
         matchers::{header, method, path},
@@ -832,7 +859,11 @@ mod fetch_url_tests {
             .mount(&server)
             .await;
         let url = server.uri();
-        let mut request = tokio::spawn(async move { super::fetch_url(&url, None).await });
+        let mut request = tokio::spawn(async move {
+            HttpClient::new()
+                .send_request(Method::GET, &url, None)
+                .await
+        });
         while server.received_requests().await.unwrap().is_empty() {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
@@ -865,7 +896,9 @@ mod fetch_url_tests {
                     .fetch_raw_response(&origin.uri())
                     .await
             } else {
-                super::fetch_url(&origin.uri(), None).await
+                HttpClient::new()
+                    .send_request(Method::GET, &origin.uri(), None)
+                    .await
             };
             assert!(result.is_err());
         }
@@ -894,7 +927,9 @@ mod fetch_url_tests {
                     .fetch_raw_response(&origin.uri())
                     .await
             } else {
-                super::fetch_url(&origin.uri(), None).await
+                HttpClient::new()
+                    .send_request(Method::GET, &origin.uri(), None)
+                    .await
             };
             assert!(result.is_err());
         }
@@ -913,7 +948,9 @@ mod fetch_url_tests {
             .mount(&mock_server)
             .await;
 
-        let result = super::fetch_url(&url, None).await;
+        let result = HttpClient::new()
+            .send_request(Method::GET, &url, None)
+            .await;
         assert!(result.is_ok());
         let response = result.unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::OK);
@@ -934,7 +971,9 @@ mod fetch_url_tests {
             .mount(&mock_server)
             .await;
 
-        let result = super::fetch_url(&url, Some(token.to_string())).await;
+        let result = HttpClient::new()
+            .send_request(Method::GET, &url, Some(token.to_string()))
+            .await;
         assert!(result.is_ok());
         let response = result.unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::OK);
@@ -953,7 +992,9 @@ mod fetch_url_tests {
             .await;
 
         // Empty string should not add Authorization header
-        let result = super::fetch_url(&url, Some("".to_string())).await;
+        let result = HttpClient::new()
+            .send_request(Method::GET, &url, Some("".to_string()))
+            .await;
         assert!(result.is_ok());
         let response = result.unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::OK);
@@ -964,7 +1005,7 @@ mod fetch_url_tests {
         // Use a non-existent URL to test network error handling
         let url = "http://127.0.0.1:9/nonexistent";
 
-        let result = super::fetch_url(url, None).await;
+        let result = HttpClient::new().send_request(Method::GET, url, None).await;
         assert!(result.is_err());
     }
 }

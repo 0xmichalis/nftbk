@@ -96,9 +96,7 @@ async fn fetch_croquet_challenge_content_with_base_url(
         let status = response.status();
         if !status.is_success() {
             return Err(anyhow::anyhow!(
-                "Failed to fetch content from {} (status: {})",
-                url,
-                status
+                "Failed to fetch content from [redacted URL] (status: {status})"
             ));
         }
         if is_gzipped {
@@ -107,7 +105,11 @@ async fn fetch_croquet_challenge_content_with_base_url(
             stream_http_to_file(response, &file_path).await?;
         }
         files_created.push(file_path.clone());
-        info!("Saved {} from {}", target_file, url);
+        info!(
+            "Saved {} from {}",
+            target_file,
+            crate::errors::endpoint_host(&url)
+        );
     }
 
     Ok(files_created)

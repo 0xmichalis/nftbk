@@ -7,7 +7,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::content::extra::fetch_and_write_extra;
 use crate::content::{Options, read_metadata, write_metadata};
-use crate::errors::redact_urls;
+use crate::errors::{endpoint_host, redact_urls};
 use crate::ipfs::url::extract_ipfs_cid;
 use crate::ipfs::{IpfsPinningProvider, PinRequest};
 
@@ -204,7 +204,11 @@ where
 
     // If local storage is configured, download content
     if let Some(output_path) = processor.output_path() {
-        debug!("Downloading {:?} from {}", opts.fallback_filename, url);
+        debug!(
+            "Downloading {:?} from {}",
+            opts.fallback_filename,
+            endpoint_host(url)
+        );
         let fallback_filename = opts.fallback_filename.clone();
         let name_for_log = fallback_filename
             .as_deref()
@@ -435,7 +439,8 @@ where
             if !downloaded.insert(url.clone()) {
                 debug!(
                     "Skipping duplicate {:?} from {}",
-                    opts.fallback_filename, url
+                    opts.fallback_filename,
+                    endpoint_host(&url)
                 );
                 continue;
             }

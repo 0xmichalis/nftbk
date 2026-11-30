@@ -1,12 +1,23 @@
+use std::fmt;
+
 use data_encoding::BASE32_NOPAD;
 
 use crate::envvar::Env;
+use crate::errors::endpoint_host;
 use crate::ipfs::config::{IPFS_GATEWAYS, IpfsGatewayConfig, IpfsGatewayType};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct GatewayUrl {
     pub url: String,
     pub bearer_token: Option<String>,
+}
+
+impl fmt::Debug for GatewayUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GatewayUrl")
+            .field("host", &endpoint_host(&self.url))
+            .finish_non_exhaustive()
+    }
 }
 
 const CIDV1: u8 = 0x01;

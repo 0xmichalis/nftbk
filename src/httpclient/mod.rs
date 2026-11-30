@@ -1,11 +1,12 @@
-use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use std::{fmt, io};
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use reqwest::{ClientBuilder, Method, RequestBuilder, redirect};
+use reqwest::{Client, ClientBuilder, Method, RequestBuilder, redirect};
+use tokio::sync::OnceCell;
 use tracing::info;
 use url::{Host, Url};
 
@@ -13,6 +14,7 @@ use crate::content::dedup::hard_link_to_identical_sibling;
 use crate::content::get_filename;
 use crate::content::{Options, extensions, try_exists, write_and_postprocess_file};
 use crate::envvar::ProcessEnv;
+use crate::errors::endpoint_host;
 use crate::httpclient::fetch::{try_fetch_response, try_head_content_length};
 use crate::httpclient::limits::{MAX_BUFFER_BYTES, MAX_FILE_BYTES, data_url_bytes, response_bytes};
 use crate::httpclient::retry::{retry_operation, should_retry};
@@ -28,10 +30,26 @@ mod limits;
 pub mod retry;
 pub mod stream;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct HttpClient {
     pub(crate) ipfs_gateways: Vec<IpfsGatewayConfig>,
     pub(crate) max_retries: u32,
+    clients: Arc<ContentClients>,
+}
+
+#[derive(Default)]
+struct ContentClients {
+    decoded: OnceCell<Client>,
+    raw: OnceCell<Client>,
+}
+
+impl fmt::Debug for HttpClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpClient")
+            .field("gateway_count", &self.ipfs_gateways.len())
+            .field("max_retries", &self.max_retries)
+            .finish_non_exhaustive()
+    }
 }
 
 impl HttpClient {
@@ -40,6 +58,7 @@ impl HttpClient {
         Self {
             ipfs_gateways,
             max_retries: DEFAULT_MAX_CONTENT_REQUEST_RETRIES,
+            clients: Arc::new(ContentClients::default()),
         }
     }
 
@@ -49,6 +68,8 @@ impl HttpClient {
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(30))
             .timeout(Duration::from_secs(300))
+            // Backups fetch sequentially within a job, so one idle socket per origin suffices.
+            .pool_max_idle_per_host(1)
             .no_proxy()
             .dns_resolver(Arc::new(PublicResolver))
             .redirect(redirect::Policy::custom(|attempt| {
@@ -62,7 +83,12 @@ impl HttpClient {
             }))
     }
 
-    fn request(&self, method: Method, url: &str, raw_body: bool) -> anyhow::Result<RequestBuilder> {
+    async fn request(
+        &self,
+        method: Method,
+        url: &str,
+        raw_body: bool,
+    ) -> anyhow::Result<RequestBuilder> {
         let url = Url::parse(url)?;
         // Only unit-test builds may start requests at loopback mock servers.
         let local_mock =
@@ -71,13 +97,21 @@ impl HttpClient {
             validate_url(&url)?;
         }
 
-        let builder = Self::client_builder();
-        let builder = if raw_body {
-            builder.no_gzip().no_brotli().no_deflate().no_zstd()
+        let client = if raw_body {
+            &self.clients.raw
         } else {
-            builder
+            &self.clients.decoded
         };
-        Ok(builder.build()?.request(method, url))
+        let client = client
+            .get_or_try_init(|| async {
+                let mut builder = Self::client_builder();
+                if raw_body {
+                    builder = builder.no_gzip().no_brotli().no_deflate().no_zstd();
+                }
+                builder.build().map_err(reqwest::Error::without_url)
+            })
+            .await?;
+        Ok(client.request(method, url))
     }
 
     pub(crate) async fn send_request(
@@ -86,7 +120,7 @@ impl HttpClient {
         url: &str,
         bearer_token: Option<String>,
     ) -> anyhow::Result<reqwest::Response> {
-        let mut request = self.request(method, url, false)?;
+        let mut request = self.request(method, url, false).await?;
         if let Some(token) = bearer_token {
             request = request.bearer_auth(token);
         }
@@ -95,7 +129,8 @@ impl HttpClient {
 
     pub(crate) async fn fetch_raw_response(&self, url: &str) -> anyhow::Result<reqwest::Response> {
         Ok(self
-            .request(Method::GET, url, true)?
+            .request(Method::GET, url, true)
+            .await?
             .send()
             .await
             .map_err(reqwest::Error::without_url)?)
@@ -124,14 +159,13 @@ impl HttpClient {
         }
 
         let resolved_url = resolve_url_with_gateways(url, &self.ipfs_gateways);
-        let gateways = self.ipfs_gateways.clone();
 
         let (result, _status) = retry_operation(
             || {
                 let url = resolved_url.clone();
-                let gateways = gateways.clone();
+                let client = self.clone();
                 Box::pin(async move {
-                    match try_fetch_response(&url, &gateways, &ProcessEnv).await {
+                    match client.try_fetch_response(&url).await {
                         (Ok(response), status) => (response_bytes(response).await, status),
                         (Err(err), status) => (Err(err), status),
                     }
@@ -152,13 +186,14 @@ impl HttpClient {
         }
 
         let resolved_url = resolve_url_with_gateways(url, &self.ipfs_gateways);
-        let gateways = self.ipfs_gateways.clone();
 
         let (result, _status) = retry_operation(
             || {
                 let url = resolved_url.clone();
-                let gateways = gateways.clone();
-                Box::pin(async move { try_head_content_length(&url, &gateways, &ProcessEnv).await })
+                let client = self.clone();
+                Box::pin(async move {
+                    try_head_content_length(&client, &url, &client.ipfs_gateways, &ProcessEnv).await
+                })
             },
             self.max_retries,
             should_retry,
@@ -212,16 +247,11 @@ impl HttpClient {
         }
 
         let resolved_url = resolve_url_with_gateways(url, &self.ipfs_gateways);
-        if url == resolved_url {
-            info!("Saving {} (url: {})", file_path.display(), url);
-        } else {
-            info!(
-                "Saving {} (original: {}, resolved: {})",
-                file_path.display(),
-                url,
-                resolved_url
-            );
-        }
+        info!(
+            "Saving {} from {}",
+            file_path.display(),
+            endpoint_host(&resolved_url)
+        );
         let file_path = self
             .fetch_and_stream_to_file(&resolved_url, &file_path, self.max_retries)
             .await?;
@@ -247,16 +277,11 @@ impl HttpClient {
         }
 
         write_and_postprocess_file(&file_path, &[], url).await?;
-        if url == resolved_url {
-            info!("Saved {} (url: {})", file_path.display(), url);
-        } else {
-            info!(
-                "Saved {} (original: {}, resolved: {})",
-                file_path.display(),
-                url,
-                resolved_url
-            );
-        }
+        info!(
+            "Saved {} from {}",
+            file_path.display(),
+            endpoint_host(&resolved_url)
+        );
         Ok(file_path)
     }
 
@@ -267,7 +292,7 @@ impl HttpClient {
         anyhow::Result<reqwest::Response>,
         Option<reqwest::StatusCode>,
     ) {
-        try_fetch_response(url, &self.ipfs_gateways, &ProcessEnv).await
+        try_fetch_response(self, url, &self.ipfs_gateways, &ProcessEnv).await
     }
 
     pub(crate) async fn fetch_and_stream_to_file(
@@ -276,36 +301,27 @@ impl HttpClient {
         file_path: &Path,
         max_retries: u32,
     ) -> anyhow::Result<PathBuf> {
-        fetch_and_stream_to_file(url, file_path, max_retries, &self.ipfs_gateways).await
-    }
-}
-
-async fn fetch_and_stream_to_file(
-    url: &str,
-    file_path: &Path,
-    max_retries: u32,
-    gateways: &[IpfsGatewayConfig],
-) -> anyhow::Result<PathBuf> {
-    let (result, _status) = retry_operation(
-        || {
-            let url = url.to_string();
-            let file_path = file_path.to_path_buf();
-            let gateways = gateways.to_owned();
-            Box::pin(async move {
-                match try_fetch_response(&url, &gateways, &ProcessEnv).await {
-                    (Ok(response), status) => {
-                        (stream_http_to_file(response, &file_path).await, status)
+        let (result, _status) = retry_operation(
+            || {
+                let url = url.to_string();
+                let file_path = file_path.to_path_buf();
+                let client = self.clone();
+                Box::pin(async move {
+                    match client.try_fetch_response(&url).await {
+                        (Ok(response), status) => {
+                            (stream_http_to_file(response, &file_path).await, status)
+                        }
+                        (Err(err), status) => (Err(err), status),
                     }
-                    (Err(err), status) => (Err(err), status),
-                }
-            })
-        },
-        max_retries,
-        should_retry,
-        url,
-    )
-    .await;
-    result
+                })
+            },
+            max_retries,
+            should_retry,
+            url,
+        )
+        .await;
+        result
+    }
 }
 
 impl Default for HttpClient {
@@ -599,6 +615,84 @@ mod public_resolver_tests {
                 .await
                 .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod request_tests {
+    use axum::{
+        Router,
+        extract::ConnectInfo,
+        http::{HeaderMap, header},
+        routing::get,
+    };
+
+    use super::*;
+
+    #[tokio::test]
+    async fn reuses_connections_within_each_body_mode() {
+        // Expose the peer port so the test can distinguish HTTP/1 connections.
+        let app = Router::new().route(
+            "/",
+            get(
+                |ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap| async move {
+                    (
+                        [
+                            ("x-peer", peer.to_string()),
+                            (
+                                "x-auth",
+                                headers.contains_key(header::AUTHORIZATION).to_string(),
+                            ),
+                            (
+                                "x-encoding",
+                                headers.contains_key(header::ACCEPT_ENCODING).to_string(),
+                            ),
+                        ],
+                        "content",
+                    )
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let client = HttpClient::new().with_max_retries(0);
+        let response = client
+            .send_request(Method::GET, &url, Some("not-a-real-key".into()))
+            .await
+            .unwrap();
+        let decoded_peer = response.headers()["x-peer"].clone();
+        assert_eq!(response.headers()["x-auth"], "true");
+        assert_eq!(response.headers()["x-encoding"], "true");
+        assert_eq!(response.bytes().await.unwrap(), "content");
+
+        let (response, _) = client.clone().try_fetch_response(&url).await;
+        let response = response.unwrap();
+        let second_peer = response.headers()["x-peer"].clone();
+        assert_eq!(response.headers()["x-auth"], "false");
+        assert_eq!(response.bytes().await.unwrap(), "content");
+        assert_eq!(client.head_content_length(&url).await.unwrap(), 7);
+
+        let response = client.fetch_raw_response(&url).await.unwrap();
+        let raw_peer = response.headers()["x-peer"].clone();
+        assert_eq!(response.headers()["x-encoding"], "false");
+        assert_eq!(response.bytes().await.unwrap(), "content");
+        let response = client.clone().fetch_raw_response(&url).await.unwrap();
+        let second_raw_peer = response.headers()["x-peer"].clone();
+        assert_eq!(response.bytes().await.unwrap(), "content");
+
+        server.abort();
+        assert_eq!(decoded_peer, second_peer);
+        assert_eq!(raw_peer, second_raw_peer);
+        assert_ne!(decoded_peer, raw_peer);
     }
 }
 
@@ -944,7 +1038,7 @@ mod fetch_tests {
     #[tokio::test]
     async fn test_fetch_http_url_404() {
         let mock_server = MockServer::start().await;
-        let url = format!("{}/not-found", mock_server.uri());
+        let url = format!("{}/not-found?key=not-a-real-key", mock_server.uri());
 
         Mock::given(method("GET"))
             .and(path("/not-found"))
@@ -952,11 +1046,14 @@ mod fetch_tests {
             .mount(&mock_server)
             .await;
 
-        let client = HttpClient::new();
-        let result = client.fetch(&url).await;
-        assert!(result.is_err());
-        let err = result.err().unwrap().to_string();
-        assert!(err.contains("HTTP error: status 404"));
+        let client = HttpClient::new().with_gateways(vec![(url.clone(), IpfsGatewayType::Path)]);
+        assert!(!format!("{client:?}").contains("not-a-real-key"));
+        let err = client.fetch(&url).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("HTTP error: status 404 Not Found from [redacted URL]")
+        );
+        assert!(!format!("{err:?}").contains("not-a-real-key"));
     }
 
     #[tokio::test]
@@ -1205,7 +1302,8 @@ mod fetch_and_stream_to_file_tests {
         let out = TempDir::new().unwrap();
         let path = out.path().join("video.mp4");
 
-        let saved = fetch_and_stream_to_file(&server.uri(), &path, 1, &[])
+        let saved = HttpClient::new()
+            .fetch_and_stream_to_file(&server.uri(), &path, 1)
             .await
             .unwrap();
 
@@ -1224,7 +1322,8 @@ mod fetch_and_stream_to_file_tests {
         let out = TempDir::new().unwrap();
         let path = out.path().join("video.mp4");
 
-        let error = fetch_and_stream_to_file(&server.uri(), &path, 1, &[])
+        let error = HttpClient::new()
+            .fetch_and_stream_to_file(&server.uri(), &path, 1)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("404 Not Found"));

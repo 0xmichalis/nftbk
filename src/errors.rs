@@ -2,6 +2,13 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+pub(crate) fn endpoint_host(endpoint: &str) -> String {
+    url::Url::parse(endpoint)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .unwrap_or_else(|| "<unknown host>".into())
+}
+
 pub(crate) fn redact_urls(message: &str) -> String {
     static URL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?i)'?\b(?:https?|wss?)://[^\s<>"]+"#)

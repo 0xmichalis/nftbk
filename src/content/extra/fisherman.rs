@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use tokio::fs;
 use tracing::{debug, info, warn};
 
-use crate::httpclient::fetch::fetch_url;
+use crate::httpclient::HttpClient;
 use crate::httpclient::stream::stream_http_to_file;
 
 pub async fn fetch_fisherman(
@@ -58,6 +58,7 @@ async fn fetch_the_fisherman_content(
     ];
 
     // Download each file
+    let client = HttpClient::new();
     let mut files_created = Vec::new();
     for file in files {
         let url = format!("{}/{}", artifact_url.trim_end_matches('/'), file);
@@ -70,7 +71,7 @@ async fn fetch_the_fisherman_content(
             continue;
         }
 
-        match fetch_url(&url, None).await {
+        match client.send_request(reqwest::Method::GET, &url, None).await {
             Ok(response) => {
                 let status = response.status();
                 if !status.is_success() {
@@ -79,7 +80,7 @@ async fn fetch_the_fisherman_content(
                 }
                 stream_http_to_file(response, &file_path).await?;
                 files_created.push(file_path.clone());
-                info!("Saved {} from {}", file, url);
+                info!("Saved {} from {}", file, crate::errors::endpoint_host(&url));
             }
             Err(e) => {
                 warn!("Failed to download {}: {}", file, e);
