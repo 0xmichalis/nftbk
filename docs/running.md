@@ -26,6 +26,7 @@ SQLX_OFFLINE=true cargo run --bin nftbk-cli -- create \
 Local backups read one NFT at a time by default. Set `NFTBK_NFT_CONCURRENCY`
 to a value from 1 through 8 to overlap token URI and metadata reads within
 each chain. File writes and pin requests follow token input order.
+With a limit above 1, each token URI lookup has 30 seconds to complete.
 
 ```sh
 NFTBK_NFT_CONCURRENCY=4 SQLX_OFFLINE=true cargo run --bin nftbk-cli -- create \

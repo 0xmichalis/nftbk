@@ -1,10 +1,12 @@
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use anyhow::{Context, anyhow};
 use async_trait::async_trait;
 use futures_util::{StreamExt, pin_mut, stream};
+use tokio::time::timeout;
 use tracing::{debug, error, info, warn};
 
 use crate::content::extra::fetch_and_write_extra;
@@ -19,6 +21,9 @@ pub mod common;
 pub mod evm;
 pub mod id;
 pub mod tezos;
+
+// Match the token URI budget in the server's observation stage.
+const TOKEN_URI_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Check for shutdown signal and return error if shutdown is requested
 fn check_shutdown_signal(config: &crate::ProcessManagementConfig) -> anyhow::Result<()> {
@@ -390,7 +395,21 @@ where
             async move {
                 debug!("Processing {}", token);
 
-                let result = match processor.get_uri(&token).await {
+                let lookup = processor.get_uri(&token);
+                let uri = if nft_concurrency.get() == 1 {
+                    lookup.await
+                } else {
+                    timeout(TOKEN_URI_TIMEOUT, lookup)
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "Token URI lookup timed out after {} seconds",
+                                TOKEN_URI_TIMEOUT.as_secs()
+                            )
+                        })
+                        .flatten()
+                };
+                let result = match uri {
                     Ok(uri) => {
                         let metadata = processor.fetch_metadata(&uri).await;
                         Ok((uri, metadata))
@@ -1852,6 +1871,7 @@ mod process_nfts_with_concurrency_tests {
         pins: Vec<Box<dyn IpfsPinningProvider>>,
         http_client: HttpClient,
         started: Mutex<Vec<String>>,
+        stalled_uri: Mutex<Option<oneshot::Receiver<()>>>,
         metadata: Mutex<VecDeque<oneshot::Receiver<Metadata>>>,
     }
 
@@ -1863,6 +1883,7 @@ mod process_nfts_with_concurrency_tests {
                 pins: Vec::new(),
                 http_client: HttpClient::new(),
                 started: Mutex::new(Vec::new()),
+                stalled_uri: Mutex::new(None),
                 metadata: Mutex::new(receivers),
             };
             (processor, senders)
@@ -1881,6 +1902,10 @@ mod process_nfts_with_concurrency_tests {
                 token.token_id != "bad-uri",
                 "RPC rejected https://rpc.example.invalid/{URL_KEY}"
             );
+            if token.token_id == "stalled-uri" {
+                let ready = self.stalled_uri.lock().unwrap().take().unwrap();
+                ready.await.unwrap();
+            }
             Ok(format!("ipfs://{CID}/{}", token.token_id))
         }
 
@@ -2066,6 +2091,78 @@ mod process_nfts_with_concurrency_tests {
                 None
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_first_uri_times_out_and_cancels_buffered_reads() {
+        let out = TempDir::new().unwrap();
+        let (mut processor, reads) = ControlledReads::new(out.path(), 2);
+        let (stalled, wait_for_uri) = oneshot::channel();
+        processor.stalled_uri = Mutex::new(Some(wait_for_uri));
+        let processor = Arc::new(processor);
+        let [completed, pending] = reads.try_into().unwrap();
+        let backup = process_nfts_with_concurrency(
+            processor.clone(),
+            tokens(&["stalled-uri", "2", "3", "4"]),
+            config(true),
+            |_| None,
+            None,
+            NonZeroUsize::new(3).unwrap(),
+        );
+        pin_mut!(backup);
+
+        assert!(futures_util::poll!(&mut backup).is_pending());
+        assert_eq!(
+            *processor.started.lock().unwrap(),
+            ["stalled-uri", "2", "3"]
+        );
+        completed.send(Ok("ready".into())).unwrap();
+        tokio::time::advance(Duration::from_secs(29)).await;
+        assert!(futures_util::poll!(&mut backup).is_pending());
+        assert!(!stalled.is_closed());
+        assert!(!pending.is_closed());
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let error = timeout(Duration::from_millis(20), backup)
+            .await
+            .expect("The URI deadline must release the stalled token")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.ends_with("(token ID stalled-uri): Token URI lookup timed out after 30 seconds")
+        );
+        assert!(stalled.is_closed());
+        assert!(pending.is_closed());
+        assert!(out.path().read_dir().unwrap().next().is_none());
+        assert_eq!(
+            *processor.started.lock().unwrap(),
+            ["stalled-uri", "2", "3"]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serial_entry_point_keeps_its_uri_wait() {
+        let out = TempDir::new().unwrap();
+        let (mut processor, reads) = ControlledReads::new(out.path(), 1);
+        let (stalled, wait_for_uri) = oneshot::channel();
+        processor.stalled_uri = Mutex::new(Some(wait_for_uri));
+        let [metadata] = reads.try_into().unwrap();
+        let backup = process_nfts(
+            Arc::new(processor),
+            tokens(&["stalled-uri"]),
+            config(true),
+            |_| None,
+            None,
+        );
+        pin_mut!(backup);
+
+        assert!(futures_util::poll!(&mut backup).is_pending());
+        tokio::time::advance(Duration::from_secs(31)).await;
+        assert!(futures_util::poll!(&mut backup).is_pending());
+        stalled.send(()).unwrap();
+        metadata.send(Ok("loaded".into())).unwrap();
+        let (archive, _) = backup.await.unwrap();
+        assert_eq!(archive.files.len(), 1);
     }
 
     #[tokio::test]

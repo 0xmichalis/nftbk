@@ -40,7 +40,7 @@ impl BackupConfig {
 
     /// Back up tokens with up to `nft_concurrency` NFT reads in flight per chain.
     /// Supports limits from 1 through 8. File writes and pin requests follow
-    /// token input order.
+    /// token input order. Limits above 1 apply a 30-second token URI timeout.
     pub async fn backup_with_nft_concurrency(
         self,
         span: Option<tracing::Span>,
@@ -289,10 +289,12 @@ mod backup_with_nft_concurrency_tests {
         assert_eq!(error.to_string(), "NFT concurrency must be between 1 and 8");
         assert!(!output.exists());
 
-        config()
-            .backup_with_nft_concurrency(None, NonZeroUsize::new(8).unwrap())
-            .await
-            .unwrap();
+        for limit in 1..=8 {
+            config()
+                .backup_with_nft_concurrency(None, NonZeroUsize::new(limit).unwrap())
+                .await
+                .unwrap();
+        }
         assert!(output.is_dir());
     }
 }
