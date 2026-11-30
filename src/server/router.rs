@@ -1,10 +1,13 @@
+use std::time::Instant;
+
 use axum::Router;
-use axum::extract::{Request, State};
+use axum::extract::{MatchedPath, Request, State};
 use axum::http::{HeaderMap, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use subtle::ConstantTimeEq;
+use tracing::{Instrument, debug, field, info_span};
 use utoipa::OpenApi;
 use utoipa_swagger_ui::SwaggerUi;
 
@@ -107,6 +110,34 @@ async fn auth(State(state): State<AppState>, mut request: Request, next: Next) -
     }
 }
 
+async fn trace_request(request: Request, next: Next) -> Response {
+    // Only log the route template; raw paths and query strings can contain secrets.
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map_or("<unmatched>", MatchedPath::as_str);
+    let method = match request.method().as_str() {
+        method @ ("CONNECT" | "DELETE" | "GET" | "HEAD" | "OPTIONS" | "PATCH" | "POST" | "PUT"
+        | "TRACE") => method,
+        _ => "OTHER",
+    };
+    let span = info_span!("http_request", %route, %method, status = field::Empty);
+
+    let response_span = span.clone();
+    async move {
+        let started = Instant::now();
+        let response = next.run(request).await;
+        response_span.record("status", response.status().as_u16());
+        debug!(
+            elapsed_ms = started.elapsed().as_millis(),
+            "HTTP response ready"
+        );
+        response
+    }
+    .instrument(span)
+    .await
+}
+
 pub fn build_router(state: AppState) -> Router {
     let protected = Router::new()
         .route("/v2/backups", get(list_backups).post(create_backup))
@@ -133,6 +164,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(SwaggerUi::new("/v2/swagger-ui").url("/v2/openapi.json", ApiDoc::openapi()))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
+        .layer(middleware::from_fn(trace_request))
         .with_state(state)
 }
 
@@ -316,6 +348,83 @@ mod build_router_tests {
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(response.headers()[header::WWW_AUTHENTICATE], "Bearer");
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    }
+}
+
+#[cfg(test)]
+mod trace_request_tests {
+    use std::fs::File;
+    use std::sync::Arc;
+
+    use axum::body::Body;
+    use axum::http::{Method, StatusCode};
+    use tower::ServiceExt;
+    use tracing::instrument::WithSubscriber;
+
+    use super::*;
+    use crate::server::database::mock::{MockDatabase, OWNER, state};
+
+    #[tokio::test]
+    async fn records_routing_outcomes_without_request_data() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = directory.path().join("http.log");
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(File::create(&log).unwrap())
+            .finish();
+        let subscriber = tracing::Dispatch::new(subscriber);
+        let app = build_router(state(Arc::new(MockDatabase::default()), directory.path()));
+        let existing_path = format!("/v2/backups/{OWNER}?cursor=private-query");
+        for (method, uri, status) in [
+            (Method::GET, existing_path.as_str(), StatusCode::NOT_FOUND),
+            (Method::GET, "/unknown-private-path", StatusCode::NOT_FOUND),
+            (
+                Method::from_bytes(b"PRIVATE-METHOD").unwrap(),
+                existing_path.as_str(),
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+        ] {
+            let request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::AUTHORIZATION, "Bearer private-authorization")
+                .body(Body::empty())
+                .unwrap();
+            let response = app
+                .clone()
+                .oneshot(request)
+                .with_subscriber(subscriber.clone())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+        }
+
+        let output = std::fs::read_to_string(log).unwrap();
+        for (route, method, status) in [
+            ("/v2/backups/{id}", "GET", 404),
+            ("<unmatched>", "GET", 404),
+            ("/v2/backups/{id}", "OTHER", 405),
+        ] {
+            assert!(
+                output.lines().any(|line| {
+                    line.contains(&format!("route={route}"))
+                        && line.contains(&format!("method={method}"))
+                        && line.contains(&format!("status={status}"))
+                        && line.contains("elapsed_ms=")
+                }),
+                "{output}"
+            );
+        }
+        for private in [
+            OWNER,
+            "private-query",
+            "unknown-private-path",
+            "PRIVATE-METHOD",
+            "private-authorization",
+        ] {
+            assert!(!output.contains(private), "{output}");
+        }
     }
 }
 

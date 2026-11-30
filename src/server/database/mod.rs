@@ -4,6 +4,7 @@ use base64::Engine;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder, Row, postgres::PgPoolOptions};
+use tracing::{Instrument, debug, info_span};
 use uuid::Uuid;
 
 use crate::server::model::*;
@@ -1023,7 +1024,19 @@ impl Database for Db {
         sqlx::query("UPDATE archives a SET state='failed',error=$1 WHERE a.state='queued' AND EXISTS(SELECT 1 FROM backups b WHERE b.id=a.backup_id AND b.state='failed')").bind(&blocked).execute(&mut *tx).await?;
         sqlx::query("UPDATE pin_sets p SET state='failed',error=$1 WHERE p.state='queued' AND EXISTS(SELECT 1 FROM backups b WHERE b.id=p.backup_id AND b.state='failed')").bind(&blocked).execute(&mut *tx).await?;
         if self.pin_check_interval_seconds > 0 {
-            sqlx::query("UPDATE operations o SET state='queued',available_at=now(),updated_at=now() FROM pin_sets p WHERE o.pin_set_id=p.id AND o.kind='pin' AND o.state='succeeded' AND p.state IN('ready','partial') AND o.updated_at < now()-make_interval(secs=>$1::double precision)").bind(self.pin_check_interval_seconds as f64).execute(&mut *tx).await?;
+            async {
+                let scheduled = sqlx::query("UPDATE operations o SET state='queued',available_at=now(),updated_at=now() FROM pin_sets p WHERE o.pin_set_id=p.id AND o.kind='pin' AND o.state='succeeded' AND p.state IN('ready','partial') AND o.updated_at < now()-make_interval(secs=>$1::double precision)")
+                    .bind(self.pin_check_interval_seconds as f64)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+                if scheduled > 0 {
+                    debug!(scheduled, "Pin rechecks queued in maintenance transaction");
+                }
+                Ok::<_, sqlx::Error>(())
+            }
+            .instrument(info_span!("pin_monitor", maintenance_phase = "pin_monitor"))
+            .await?;
         }
         tx.commit().await?;
         let abandoned=sqlx::query("SELECT b.owner_id::text AS owner_id,COALESCE(p.backup_id,p.archive_id,p.pin_set_id)::text AS target_id,CASE WHEN p.backup_id IS NOT NULL THEN 'backup' WHEN p.archive_id IS NOT NULL THEN 'archive' ELSE 'pin_set' END AS resource FROM payments p JOIN quotes q ON q.id=p.quote_id LEFT JOIN archives a ON a.id=p.archive_id LEFT JOIN pin_sets ps ON ps.id=p.pin_set_id JOIN backups b ON b.id=COALESCE(p.backup_id,a.backup_id,ps.backup_id) WHERE q.expires_at<=now() AND p.state IN('pending','failed') AND CASE WHEN p.backup_id IS NOT NULL THEN b.state WHEN p.archive_id IS NOT NULL THEN a.state ELSE ps.state END='awaiting_payment' LIMIT 100").fetch_all(&self.pool).await?;

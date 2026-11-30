@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use futures_util::FutureExt;
 use serde_json::json;
 use tokio::task::JoinHandle;
-use tracing::{error, warn};
+use tracing::{Instrument, error, info_span, warn};
 
 use crate::ipfs::PinRequest;
 use crate::server::AppState;
@@ -14,9 +14,9 @@ use crate::server::snapshot::{build_archive, capture, failure, quote};
 
 pub fn spawn_workers(parallelism: usize, state: AppState) -> Vec<JoinHandle<()>> {
     (0..parallelism.max(1))
-        .map(|_| {
+        .map(|worker_index| {
             let state = state.clone();
-            tokio::spawn(async move {
+            let worker = async move {
                 while !state.shutdown_flag.load(Ordering::SeqCst) {
                     match state.db.claim().await {
                         Ok(Some(claim)) => run(state.clone(), claim).await,
@@ -27,11 +27,21 @@ pub fn spawn_workers(parallelism: usize, state: AppState) -> Vec<JoinHandle<()>>
                         }
                     }
                 }
-            })
+            };
+            tokio::spawn(worker.instrument(info_span!(
+                "worker",
+                component = "worker",
+                worker_index
+            )))
         })
         .collect()
 }
 
+#[tracing::instrument(name = "worker_operation", skip_all, fields(
+    operation_id = %claim.operation.id,
+    operation_kind = %claim.operation.kind,
+    attempt = claim.operation.attempts,
+))]
 async fn run(state: AppState, claim: Claim) {
     let heartbeat = async {
         loop {
@@ -381,30 +391,36 @@ async fn delete_backup(state: &AppState, claim: &Claim) -> Result<()> {
 }
 
 pub fn spawn_maintenance(state: AppState) -> JoinHandle<()> {
-    tokio::spawn(async move {
+    let maintenance = async move {
         let mut last_staging_cleanup =
             tokio::time::Instant::now() - std::time::Duration::from_secs(60);
         while !state.shutdown_flag.load(Ordering::SeqCst) {
             if let Err(error) = state.db.maintenance().await {
                 error!(%error,"Operation recovery failed");
             }
-            if last_staging_cleanup.elapsed() >= std::time::Duration::from_secs(60) {
-                if let Err(error) = state.storage.cleanup_staging(state.db.as_ref()).await {
-                    error!(%error,"Staging cleanup remains pending");
-                }
-                last_staging_cleanup = tokio::time::Instant::now();
-            }
-            match state.db.garbage(None).await {
-                Ok(blobs) => {
-                    for blob in blobs {
-                        if let Err(error) = state.storage.collect(state.db.as_ref(), &blob).await {
-                            error!(%error,"Blob cleanup remains pending");
-                        }
-                    }
-                }
-                Err(error) => error!(%error,"Could not schedule blob cleanup"),
-            }
+            prune(&state, &mut last_staging_cleanup).await;
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
-    })
+    };
+    tokio::spawn(maintenance.instrument(info_span!("maintenance", component = "maintenance")))
+}
+
+#[tracing::instrument(name = "pruner", skip_all, fields(maintenance_phase = "pruner"))]
+async fn prune(state: &AppState, last_staging_cleanup: &mut tokio::time::Instant) {
+    if last_staging_cleanup.elapsed() >= std::time::Duration::from_secs(60) {
+        if let Err(error) = state.storage.cleanup_staging(state.db.as_ref()).await {
+            error!(%error,"Staging cleanup remains pending");
+        }
+        *last_staging_cleanup = tokio::time::Instant::now();
+    }
+    match state.db.garbage(None).await {
+        Ok(blobs) => {
+            for blob in blobs {
+                if let Err(error) = state.storage.collect(state.db.as_ref(), &blob).await {
+                    error!(%error,"Blob cleanup remains pending");
+                }
+            }
+        }
+        Err(error) => error!(%error,"Could not schedule blob cleanup"),
+    }
 }
