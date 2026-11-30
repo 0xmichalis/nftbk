@@ -88,7 +88,7 @@ fn is_cidv1_base32(cid: &str) -> bool {
     u64::try_from(digest.len()) == Ok(hash_len)
 }
 
-fn is_valid_cid(cid: &str) -> bool {
+pub(crate) fn is_valid_cid(cid: &str) -> bool {
     is_cidv0(cid) || is_cidv1_base32(cid)
 }
 
