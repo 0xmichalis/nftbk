@@ -6,12 +6,12 @@ use alloy_primitives::{Address, Bytes, U256};
 use alloy_rpc_client::{ClientBuilder, RpcClient};
 use alloy_sol_types::{SolCall, sol};
 use anyhow::{Error, Result, ensure};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::time::sleep;
 use tracing::debug;
 
-use crate::chain::ContractTokenInfo;
 use crate::chain::common::{ContractTokenId, NFTAttribute};
+use crate::chain::{ContractTokenInfo, NFTChainProcessor};
 use crate::content::Options;
 use crate::errors::endpoint_host;
 use crate::httpclient::HttpClient;
@@ -42,12 +42,6 @@ pub struct NFTMetadata {
     pub image: Option<String>,
     #[serde(alias = "imageUrl")]
     pub image_url: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "deserialize_image_hash",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub image_hash: Option<String>,
     pub animation_url: Option<String>,
     pub animation_details: Option<AnimationDetails>,
     pub external_url: Option<String>,
@@ -57,6 +51,19 @@ pub struct NFTMetadata {
     pub media: Option<Media>,
     pub content: Option<Media>,
     pub assets: Option<Assets>,
+}
+
+// Keep provider-specific backup fields out of the public metadata model.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct EvmBackupMetadata {
+    #[serde(flatten)]
+    metadata: NFTMetadata,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_image_hash",
+        skip_serializing_if = "Option::is_none"
+    )]
+    image_hash: Option<String>,
 }
 
 fn deserialize_image_hash<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
@@ -237,22 +244,17 @@ impl EvmChainProcessor {
             http_client: HttpClient::new().with_max_retries(max_content_request_retries),
         })
     }
-}
 
-#[async_trait::async_trait]
-impl crate::chain::NFTChainProcessor for EvmChainProcessor {
-    type Metadata = NFTMetadata;
-    type ContractTokenId = ContractTokenId;
-    type RpcClient = EvmProvider;
-
-    async fn fetch_metadata(&self, token_uri: &str) -> anyhow::Result<Self::Metadata> {
+    async fn fetch_metadata_as<T: DeserializeOwned>(&self, token_uri: &str) -> Result<T> {
         debug!("Fetching metadata from {}", endpoint_host(token_uri));
         let bytes = self.http_client.fetch(token_uri).await?;
-        let metadata: NFTMetadata = serde_json::from_slice(&bytes)?;
-        Ok(metadata)
+        Ok(serde_json::from_slice(&bytes)?)
     }
 
-    fn collect_urls(metadata: &Self::Metadata) -> Vec<(String, Options)> {
+    fn collect_metadata_urls(
+        metadata: &NFTMetadata,
+        image_hash: Option<&str>,
+    ) -> Vec<(String, Options)> {
         let mut urls_to_download = Vec::new();
         let mut seen = std::collections::HashSet::new();
 
@@ -309,11 +311,7 @@ impl crate::chain::NFTChainProcessor for EvmChainProcessor {
                 },
             );
         }
-        let image_hash_uri = metadata
-            .image_hash
-            .as_deref()
-            .filter(|cid| is_valid_cid(cid))
-            .map(|cid| format!("ipfs://{cid}"));
+        let image_hash_uri = image_hash.map(|cid| format!("ipfs://{cid}"));
         let animation_url = metadata
             .animation_url
             .as_deref()
@@ -378,6 +376,21 @@ impl crate::chain::NFTChainProcessor for EvmChainProcessor {
         }
         urls_to_download
     }
+}
+
+#[async_trait::async_trait]
+impl NFTChainProcessor for EvmChainProcessor {
+    type Metadata = NFTMetadata;
+    type ContractTokenId = ContractTokenId;
+    type RpcClient = EvmProvider;
+
+    async fn fetch_metadata(&self, token_uri: &str) -> Result<NFTMetadata> {
+        self.fetch_metadata_as(token_uri).await
+    }
+
+    fn collect_urls(metadata: &NFTMetadata) -> Vec<(String, Options)> {
+        Self::collect_metadata_urls(metadata, None)
+    }
 
     async fn get_uri(&self, token: &Self::ContractTokenId) -> anyhow::Result<String> {
         let token_addr = token.address().parse::<Address>()?;
@@ -432,6 +445,51 @@ impl crate::chain::NFTChainProcessor for EvmChainProcessor {
 
     fn output_path(&self) -> Option<&std::path::Path> {
         self.output_path.as_deref()
+    }
+}
+
+pub(crate) struct EvmBackupProcessor(EvmChainProcessor);
+
+impl EvmBackupProcessor {
+    pub(crate) async fn new(
+        rpc_url: &str,
+        storage_config: StorageConfig,
+        max_content_request_retries: u32,
+    ) -> Result<Self> {
+        EvmChainProcessor::new(rpc_url, storage_config, max_content_request_retries)
+            .await
+            .map(Self)
+    }
+}
+
+#[async_trait::async_trait]
+impl NFTChainProcessor for EvmBackupProcessor {
+    type Metadata = EvmBackupMetadata;
+    type ContractTokenId = ContractTokenId;
+    type RpcClient = EvmProvider;
+
+    async fn get_uri(&self, token: &ContractTokenId) -> Result<String> {
+        self.0.get_uri(token).await
+    }
+
+    async fn fetch_metadata(&self, token_uri: &str) -> Result<EvmBackupMetadata> {
+        self.0.fetch_metadata_as(token_uri).await
+    }
+
+    fn collect_urls(metadata: &EvmBackupMetadata) -> Vec<(String, Options)> {
+        EvmChainProcessor::collect_metadata_urls(&metadata.metadata, metadata.image_hash.as_deref())
+    }
+
+    fn ipfs_pinning_providers(&self) -> &[Box<dyn IpfsPinningProvider>] {
+        self.0.ipfs_pinning_providers()
+    }
+
+    fn http_client(&self) -> &HttpClient {
+        self.0.http_client()
+    }
+
+    fn output_path(&self) -> Option<&std::path::Path> {
+        self.0.output_path()
     }
 }
 
@@ -567,7 +625,6 @@ async fn generate_cryptopunks_data_uri_from_contract(
         description: Some("CryptoPunks launched as a fixed set of 10,000 items in mid-2017 and became one of the inspirations for the ERC-721 standard. They have been featured in places like The New York Times, Christie's of London, Art|Basel Miami, and The PBS NewsHour.".to_string()),
         image: None,
         image_url: Some(svg_data_uri),
-        image_hash: None,
         animation_url: None,
         animation_details: None,
         external_url: None,
@@ -845,7 +902,6 @@ mod collect_urls_tests {
             description: None,
             image: Some("ipfs://image-cid".to_string()),
             image_url: Some("ipfs://image-cid".to_string()), // duplicate
-            image_hash: None,
             animation_url: Some("https://example.com/anim.html".to_string()),
             animation_details: Some(AnimationDetails::Object {
                 format: Some("html".to_string()),
@@ -880,11 +936,32 @@ mod collect_urls_tests {
         );
     }
 
-    fn asset_urls(metadata: &NFTMetadata) -> Vec<(String, String)> {
-        EvmChainProcessor::collect_urls(metadata)
+    fn asset_urls(metadata: &EvmBackupMetadata) -> Vec<(String, String)> {
+        EvmBackupProcessor::collect_urls(metadata)
             .into_iter()
             .map(|(url, options)| (url, options.fallback_filename.unwrap()))
             .collect()
+    }
+
+    #[test]
+    fn reads_metadata_saved_without_an_image_hash() {
+        let original: NFTMetadata = serde_json::from_value(serde_json::json!({
+            "image": NIFTY_PREVIEW_URL,
+            "animation_url": NIFTY_VIDEO_URL,
+            "attributes": [{"trait_type": "Serial", "value": 1}],
+        }))
+        .unwrap();
+        let saved = serde_json::to_vec(&original).unwrap();
+        let restored: EvmBackupMetadata = serde_json::from_slice(&saved).unwrap();
+
+        assert_eq!(
+            asset_urls(&restored),
+            [
+                (NIFTY_PREVIEW_URL.into(), "image".into()),
+                (NIFTY_VIDEO_URL.into(), "animation".into()),
+            ]
+        );
+        assert_eq!(serde_json::to_vec(&restored).unwrap(), saved);
     }
 
     #[test]
@@ -893,7 +970,7 @@ mod collect_urls_tests {
             NIFTY_VIDEO_URL,
             "https://res.cloudinary.com/nifty-gateway/video/upload/v1603975875/Beeple/BIDEN_WIN_iwkosh.mp4",
         ] {
-            let metadata: NFTMetadata = serde_json::from_value(serde_json::json!({
+            let metadata: EvmBackupMetadata = serde_json::from_value(serde_json::json!({
                 "image": NIFTY_PREVIEW_URL,
                 "image_hash": NIFTY_VIDEO_CID,
                 "animation_url": animation,
@@ -907,9 +984,12 @@ mod collect_urls_tests {
                     (format!("ipfs://{NIFTY_VIDEO_CID}"), "animation".into()),
                 ]
             );
-            let saved = serde_json::to_value(&metadata).unwrap();
-            assert_eq!(saved["image_hash"], NIFTY_VIDEO_CID);
-            assert_eq!(saved["animation_url"], animation);
+            let saved = serde_json::to_vec(&metadata).unwrap();
+            let document: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+            assert_eq!(document["image_hash"], NIFTY_VIDEO_CID);
+            assert_eq!(document["animation_url"], animation);
+            let restored: EvmBackupMetadata = serde_json::from_slice(&saved).unwrap();
+            assert_eq!(asset_urls(&restored), asset_urls(&metadata));
         }
     }
 
@@ -920,7 +1000,7 @@ mod collect_urls_tests {
             None,
             Some("https://media.niftygateway.com/image/upload/art.png"),
         ] {
-            let metadata: NFTMetadata = serde_json::from_value(serde_json::json!({
+            let metadata: EvmBackupMetadata = serde_json::from_value(serde_json::json!({
                 "imageUrl": image_url,
                 "image_hash": cid,
                 "animation_url": "",
@@ -943,7 +1023,7 @@ mod collect_urls_tests {
             serde_json::json!([NIFTY_VIDEO_CID]),
             serde_json::json!(format!("https://example.com/{SENTINEL}")),
         ] {
-            let metadata: NFTMetadata = serde_json::from_value(serde_json::json!({
+            let metadata: EvmBackupMetadata = serde_json::from_value(serde_json::json!({
                 "image": NIFTY_PREVIEW_URL,
                 "image_hash": hash,
                 "animation_url": NIFTY_VIDEO_URL,
@@ -971,7 +1051,7 @@ mod collect_urls_tests {
     fn keeps_unrelated_image_and_animation_urls() {
         let image = "https://example.com/preview.png";
         let animation = "https://res.cloudinary.com/another-account/video/upload/animation.mp4";
-        let metadata: NFTMetadata = serde_json::from_value(serde_json::json!({
+        let metadata: EvmBackupMetadata = serde_json::from_value(serde_json::json!({
             "image": image,
             "image_hash": NIFTY_VIDEO_CID,
             "animation_url": animation,

@@ -7,7 +7,7 @@ use tokio::fs;
 use tracing::{Instrument, info, warn};
 
 use crate::chain::common::ContractTokenId;
-use crate::chain::evm::EvmChainProcessor;
+use crate::chain::evm::EvmBackupProcessor;
 use crate::chain::tezos::TezosSnapshot;
 use crate::chain::{process_nfts_with_concurrency, size_nfts};
 use crate::size::format_size;
@@ -110,7 +110,7 @@ impl BackupConfig {
                         .await?
                     } else {
                         let processor = Arc::new(
-                            EvmChainProcessor::new(
+                            EvmBackupProcessor::new(
                                 rpc_url,
                                 cfg.storage_config.clone(),
                                 cfg.process_config.max_content_request_retries,
@@ -224,7 +224,7 @@ impl BackupConfig {
                         .await?
                     } else {
                         let processor = Arc::new(
-                            EvmChainProcessor::new(
+                            EvmBackupProcessor::new(
                                 rpc_url,
                                 cfg.storage_config.clone(),
                                 cfg.process_config.max_content_request_retries,
