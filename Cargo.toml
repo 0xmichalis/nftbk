@@ -53,10 +53,10 @@ sha2 = "0.10"
 sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "chrono", "json"] }
 subtle = "2"
 tar = "0.4"
-tezos-contract = { git = "https://github.com/0xmichalis/tezos-rust-sdk", tag = "v0.4.3" }
-tezos-core = { git = "https://github.com/0xmichalis/tezos-rust-sdk", tag = "v0.4.3" }
-tezos-michelson = { git = "https://github.com/0xmichalis/tezos-rust-sdk", tag = "v0.4.3" }
-tezos-rpc = { git = "https://github.com/0xmichalis/tezos-rust-sdk", tag = "v0.4.3" }
+tezos-contract = { git = "https://github.com/0xmichalis/tezos-rust-sdk", rev = "bf4c8b232a2dd84810ee133a2f1e0193aa7c9471" }
+tezos-core = { git = "https://github.com/0xmichalis/tezos-rust-sdk", rev = "bf4c8b232a2dd84810ee133a2f1e0193aa7c9471" }
+tezos-michelson = { git = "https://github.com/0xmichalis/tezos-rust-sdk", rev = "bf4c8b232a2dd84810ee133a2f1e0193aa7c9471" }
+tezos-rpc = { git = "https://github.com/0xmichalis/tezos-rust-sdk", rev = "bf4c8b232a2dd84810ee133a2f1e0193aa7c9471" }
 time = { version = "0.3", features = ["macros", "formatting"] }
 tokio = { version = "1.53.3", features = ["full"] }
 tokio-util = "0.7"

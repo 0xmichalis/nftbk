@@ -5096,8 +5096,8 @@ dependencies = [
 
 [[package]]
 name = "tezos-contract"
-version = "0.4.3"
-source = "git+https://github.com/0xmichalis/tezos-rust-sdk?tag=v0.4.3#5678f08559aa8b10f9fd6b837a82de2ebd7872a8"
+version = "0.4.4"
+source = "git+https://github.com/0xmichalis/tezos-rust-sdk?rev=bf4c8b232a2dd84810ee133a2f1e0193aa7c9471#bf4c8b232a2dd84810ee133a2f1e0193aa7c9471"
 dependencies = [
  "async-trait",
  "derive_more 0.99.20",
@@ -5109,8 +5109,8 @@ dependencies = [
 
 [[package]]
 name = "tezos-core"
-version = "0.4.3"
-source = "git+https://github.com/0xmichalis/tezos-rust-sdk?tag=v0.4.3#5678f08559aa8b10f9fd6b837a82de2ebd7872a8"
+version = "0.4.4"
+source = "git+https://github.com/0xmichalis/tezos-rust-sdk?rev=bf4c8b232a2dd84810ee133a2f1e0193aa7c9471#bf4c8b232a2dd84810ee133a2f1e0193aa7c9471"
 dependencies = [
  "blake2",
  "bs58 0.4.0",
@@ -5127,8 +5127,8 @@ dependencies = [
 
 [[package]]
 name = "tezos-michelson"
-version = "0.4.3"
-source = "git+https://github.com/0xmichalis/tezos-rust-sdk?tag=v0.4.3#5678f08559aa8b10f9fd6b837a82de2ebd7872a8"
+version = "0.4.4"
+source = "git+https://github.com/0xmichalis/tezos-rust-sdk?rev=bf4c8b232a2dd84810ee133a2f1e0193aa7c9471#bf4c8b232a2dd84810ee133a2f1e0193aa7c9471"
 dependencies = [
  "chrono",
  "derive_more 0.99.20",
@@ -5143,8 +5143,8 @@ dependencies = [
 
 [[package]]
 name = "tezos-operation"
-version = "0.4.3"
-source = "git+https://github.com/0xmichalis/tezos-rust-sdk?tag=v0.4.3#5678f08559aa8b10f9fd6b837a82de2ebd7872a8"
+version = "0.4.4"
+source = "git+https://github.com/0xmichalis/tezos-rust-sdk?rev=bf4c8b232a2dd84810ee133a2f1e0193aa7c9471#bf4c8b232a2dd84810ee133a2f1e0193aa7c9471"
 dependencies = [
  "chrono",
  "derive_more 0.99.20",
@@ -5157,8 +5157,8 @@ dependencies = [
 
 [[package]]
 name = "tezos-rpc"
-version = "0.4.3"
-source = "git+https://github.com/0xmichalis/tezos-rust-sdk?tag=v0.4.3#5678f08559aa8b10f9fd6b837a82de2ebd7872a8"
+version = "0.4.4"
+source = "git+https://github.com/0xmichalis/tezos-rust-sdk?rev=bf4c8b232a2dd84810ee133a2f1e0193aa7c9471#bf4c8b232a2dd84810ee133a2f1e0193aa7c9471"
 dependencies = [
  "async-trait",
  "chrono",
