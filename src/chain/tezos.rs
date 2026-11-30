@@ -1,15 +1,22 @@
-use std::convert::TryInto;
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
+use anyhow::{Context, Result, anyhow};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
-use tezos_contract::ContractFetcher;
+use tezos_contract::{BigMap, ContractFetcher, Error as ContractError};
+use tezos_core::types::encoded::{ContractHash, Encoded};
 use tezos_core::types::number::Int;
 use tezos_michelson::michelson::data;
+use tezos_rpc::Error as RpcError;
 use tezos_rpc::client::TezosRpc;
 use tezos_rpc::http::default::HttpClient as TezosHttpClient;
+use tezos_rpc::models::block::BlockId;
+use tokio::sync::OnceCell;
 use tracing::debug;
 
+use crate::chain::NFTChainProcessor;
 use crate::chain::common::ContractTokenId;
 use crate::content::Options;
 use crate::errors::endpoint_host;
@@ -65,10 +72,42 @@ impl TezosChainProcessor {
                 .with_max_retries(max_content_request_retries),
         })
     }
+
+    async fn discover(&self, address: ContractHash, block: Option<&BlockId>) -> Result<BigMap> {
+        let contract = self
+            .rpc
+            .contract_at(address, block)
+            .await
+            .map_err(contract_error)
+            .context("Could not discover Tezos token metadata")?;
+        contract
+            .storage()
+            .big_maps()
+            .get_by_name("token_metadata")
+            .cloned()
+            .context("Contract does not have token_metadata big map")
+    }
+
+    async fn token_uri(
+        &self,
+        map: &BigMap,
+        token_id: Int,
+        block: Option<&BlockId>,
+    ) -> Result<String> {
+        let value = map
+            .get_value(&self.rpc, data::int(token_id), block)
+            .await
+            .map_err(contract_error)
+            .context("Could not read Tezos token metadata")?;
+
+        // Convert to JSON to access the raw hex string
+        let json_value = serde_json::to_value(value)?;
+        Ok(get_uri_from_token_metadata(&json_value).unwrap_or_default())
+    }
 }
 
 #[async_trait::async_trait]
-impl crate::chain::NFTChainProcessor for TezosChainProcessor {
+impl NFTChainProcessor for TezosChainProcessor {
     type Metadata = NFTMetadata;
     type ContractTokenId = ContractTokenId;
     type RpcClient = tezos_rpc::client::TezosRpc<TezosHttpClient>;
@@ -133,25 +172,10 @@ impl crate::chain::NFTChainProcessor for TezosChainProcessor {
     }
 
     async fn get_uri(&self, token: &Self::ContractTokenId) -> anyhow::Result<String> {
-        let nft_contract = self
-            .rpc
-            .contract_at(token.address.clone().try_into()?, None)
-            .await?;
-        let token_metadata = nft_contract
-            .storage()
-            .big_maps()
-            .get_by_name("token_metadata")
-            .ok_or_else(|| anyhow::anyhow!("Contract does not have token_metadata big map"))?;
-        let token_id = Int::from(&token.token_id)?;
-        let token_id_michelson = data::int(token_id);
-        let value = token_metadata
-            .get_value(&self.rpc, token_id_michelson, None)
-            .await?;
-
-        // Convert to JSON to access the raw hex string
-        let json_value = serde_json::to_value(value)?;
-
-        Ok(get_uri_from_token_metadata(&json_value).unwrap_or_default())
+        let address = token.address.as_str().try_into()?;
+        let token_id = Int::from(token.token_id.as_str())?;
+        let map = self.discover(address, None).await?;
+        self.token_uri(&map, token_id, None).await
     }
 
     fn ipfs_pinning_providers(&self) -> &[Box<dyn IpfsPinningProvider>] {
@@ -164,6 +188,128 @@ impl crate::chain::NFTChainProcessor for TezosChainProcessor {
 
     fn output_path(&self) -> Option<&std::path::Path> {
         self.output_path.as_deref()
+    }
+}
+
+/// One configured Tezos RPC and its first successfully resolved head for an operation.
+pub(crate) struct TezosSnapshot {
+    processor: TezosChainProcessor,
+    block: OnceCell<BlockId>,
+    maps: Mutex<HashMap<String, Arc<OnceCell<BigMap>>>>,
+    token_count: usize,
+}
+
+impl TezosSnapshot {
+    pub(crate) fn new(
+        rpc_url: &str,
+        storage: StorageConfig,
+        max_content_request_retries: u32,
+        token_count: usize,
+    ) -> Result<Self> {
+        Ok(Self {
+            processor: TezosChainProcessor::new(rpc_url, storage, max_content_request_retries)?,
+            block: OnceCell::new(),
+            maps: Mutex::new(HashMap::new()),
+            token_count,
+        })
+    }
+
+    pub(crate) fn block_reference(&self) -> Option<String> {
+        self.block.get().map(BlockId::value)
+    }
+
+    fn map_slot(&self, address: &ContractHash) -> Arc<OnceCell<BigMap>> {
+        let mut maps = self.maps.lock().expect("Tezos discovery lock poisoned");
+        if let Some(slot) = maps.get(address.value()) {
+            return Arc::clone(slot);
+        }
+        // Each observed token can consume at most one slot, even if discovery fails.
+        assert!(
+            maps.len() < self.token_count,
+            "Tezos contract count exceeds the operation's token count"
+        );
+        let slot = Arc::new(OnceCell::new());
+        maps.insert(address.value().to_owned(), Arc::clone(&slot));
+        slot
+    }
+}
+
+#[async_trait::async_trait]
+impl NFTChainProcessor for TezosSnapshot {
+    type Metadata = NFTMetadata;
+    type ContractTokenId = ContractTokenId;
+    type RpcClient = TezosRpc<TezosHttpClient>;
+
+    async fn get_uri(&self, token: &ContractTokenId) -> Result<String> {
+        let address = token.address.as_str().try_into()?;
+        let token_id = Int::from(token.token_id.as_str())?;
+        let block = self
+            .block
+            .get_or_try_init(|| async {
+                let hash = self
+                    .processor
+                    .rpc
+                    .get_block_hash()
+                    .send()
+                    .await
+                    .map_err(rpc_error)
+                    .context("Could not resolve Tezos head")?;
+                // The SDK's BlockHash deserializer only checks the prefix and length.
+                hash.to_bytes().context("Invalid Tezos block hash")?;
+                Ok::<_, anyhow::Error>(BlockId::Hash(hash))
+            })
+            .await?;
+
+        // The slot lock never spans I/O. Failed or cancelled discovery leaves
+        // the cell empty so a later token can try it again at the same block.
+        let slot = self.map_slot(&address);
+        let map = slot
+            .get_or_try_init(|| self.processor.discover(address, Some(block)))
+            .await?;
+        self.processor.token_uri(map, token_id, Some(block)).await
+    }
+
+    async fn fetch_metadata(&self, token_uri: &str) -> Result<NFTMetadata> {
+        self.processor.fetch_metadata(token_uri).await
+    }
+
+    fn collect_urls(metadata: &NFTMetadata) -> Vec<(String, Options)> {
+        TezosChainProcessor::collect_urls(metadata)
+    }
+
+    fn ipfs_pinning_providers(&self) -> &[Box<dyn IpfsPinningProvider>] {
+        self.processor.ipfs_pinning_providers()
+    }
+
+    fn http_client(&self) -> &crate::httpclient::HttpClient {
+        self.processor.http_client()
+    }
+
+    fn output_path(&self) -> Option<&std::path::Path> {
+        self.processor.output_path()
+    }
+}
+
+fn contract_error(error: ContractError) -> anyhow::Error {
+    match error {
+        ContractError::Rpc { source } => rpc_error(source),
+        other => other.into(),
+    }
+}
+
+fn rpc_error(error: RpcError) -> anyhow::Error {
+    match error {
+        RpcError::HttpError { source } => source.without_url().into(),
+        // RPC gateways may echo credential-bearing paths in their error bodies.
+        RpcError::RpcErrorPlain { .. } | RpcError::RpcErrors(_) => {
+            anyhow!("Tezos RPC rejected the request")
+        }
+        RpcError::ParsingError { source } => anyhow!(
+            "Invalid Tezos RPC JSON at line {}, column {}",
+            source.line(),
+            source.column()
+        ),
+        other => other.into(),
     }
 }
 
@@ -236,6 +382,347 @@ fn get_uri_from_token_metadata(json_value: &serde_json::Value) -> Option<String>
             Some(format!("data:application/json;base64,{base64}"))
         }
         std::cmp::Ordering::Less => None,
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod rpc_fixture {
+    use base64::Engine;
+    use serde_json::json;
+    use wiremock::{
+        Mock, MockBuilder, ResponseTemplate,
+        matchers::{body_json, method, path},
+    };
+
+    use super::StorageConfig;
+
+    pub(crate) const HEAD_PATH: &str = "/chains/main/blocks/head/hash";
+    pub(crate) const BLOCK: &str = "BLsqrZ5VimZ5ZJf4s256PH9JP4GAsKnaLsb8BxTkZJN2ijq77KA";
+    pub(crate) const NEXT_BLOCK: &str = "BMSEPKx3ZwUP1yowNc9nu39SxQo4bsuCeybRyokCTDaoZxCw1B3";
+    pub(crate) const CONTRACT: &str = "KT1RJ6PbjHpwc3M5rw5s2Nbmefwbuwbdxton";
+
+    pub(super) fn storage() -> StorageConfig {
+        StorageConfig {
+            output_path: None,
+            prune_redundant: false,
+            ipfs_pinning_configs: vec![],
+        }
+    }
+
+    pub(crate) fn head(block: &str) -> Mock {
+        Mock::given(method("GET"))
+            .and(path(HEAD_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(block))
+            .expect(1)
+    }
+
+    pub(crate) fn script_request(block: &str, contract: &str) -> MockBuilder {
+        Mock::given(method("POST"))
+            .and(path(format!(
+                "/chains/main/blocks/{block}/context/contracts/{contract}/script/normalized"
+            )))
+            .and(body_json(json!({"unparsing_mode": "Optimized_legacy"})))
+    }
+
+    pub(crate) fn script(block: &str, contract: &str, id: u32) -> Mock {
+        script_request(block, contract)
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "code": [
+                    {"prim": "parameter", "args": [{"prim": "unit"}]},
+                    {"prim": "storage", "args": [{
+                        "prim": "big_map", "annots": ["%token_metadata"], "args": [
+                            {"prim": "nat"},
+                            {"prim": "pair", "args": [
+                                {"prim": "nat"},
+                                {"prim": "map", "args": [{"prim": "string"}, {"prim": "bytes"}]}
+                            ]}
+                        ]
+                    }]},
+                    {"prim": "code", "args": [[]]}
+                ],
+                "storage": {"int": id.to_string()}
+            })))
+            .expect(1)
+    }
+
+    pub(crate) fn key_request(block: &str, id: u32, token: usize) -> MockBuilder {
+        // Script-expression hashes of the packed Michelson nat keys 0 and 1.
+        const KEYS: [&str; 2] = [
+            "exprtZBwZUeYYYfUs9B9Rg2ywHezVHnCCnmF9WsDQVrs582dSK63dC",
+            "expru2dKqDfZG8hu4wNGkiyunvq2hdSKuVYtcKta7BWP6Q18oNxKjS",
+        ];
+        Mock::given(method("POST"))
+            .and(path(format!(
+                "/chains/main/blocks/{block}/context/big_maps/{id}/{}/normalized",
+                KEYS[token]
+            )))
+            .and(body_json(json!({"unparsing_mode": "Optimized_legacy"})))
+    }
+
+    pub(crate) fn key(block: &str, id: u32, token: usize, uri: &str) -> Mock {
+        key_request(block, id, token)
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "prim": "Pair",
+                "args": [
+                    {"int": token.to_string()},
+                    [{"prim": "Elt", "args": [{"string": ""}, {"bytes": hex::encode(uri)}]}]
+                ]
+            })))
+            .expect(1)
+    }
+
+    pub(crate) fn metadata_uri(name: &str) -> String {
+        let payload =
+            base64::engine::general_purpose::STANDARD.encode(json!({"name":name}).to_string());
+        format!("data:application/json;base64,{payload}")
+    }
+}
+
+#[cfg(test)]
+mod map_slot_tests {
+    use super::rpc_fixture::storage;
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "Tezos contract count exceeds the operation's token count")]
+    fn admits_distinct_contracts_up_to_the_token_count() {
+        // A server operation can contain up to 1,000 NFTs on one chain.
+        const TOKEN_COUNT: u32 = 1_000;
+        let snapshot =
+            TezosSnapshot::new("https://rpc.example", storage(), 0, TOKEN_COUNT as usize).unwrap();
+        let address = |index: u32| {
+            let mut bytes = [0; 20];
+            bytes[..4].copy_from_slice(&index.to_be_bytes());
+            ContractHash::from_bytes(&bytes).unwrap()
+        };
+        let first = snapshot.map_slot(&address(0));
+        for index in 1..TOKEN_COUNT {
+            snapshot.map_slot(&address(index));
+        }
+        assert_eq!(snapshot.maps.lock().unwrap().len(), TOKEN_COUNT as usize);
+        assert!(Arc::ptr_eq(&first, &snapshot.map_slot(&address(0))));
+
+        snapshot.map_slot(&address(TOKEN_COUNT));
+    }
+}
+
+#[cfg(test)]
+mod get_uri_tests {
+    use std::time::Duration;
+
+    use serde_json::json;
+    use tokio::sync::Notify;
+    use wiremock::{
+        Mock, MockServer, Request, ResponseTemplate,
+        matchers::{method, path},
+    };
+
+    use super::rpc_fixture::*;
+    use super::*;
+
+    fn token(contract: &str, id: usize) -> ContractTokenId {
+        ContractTokenId {
+            address: contract.into(),
+            token_id: id.to_string(),
+            chain_name: "tezos:NetXdQprcVkpaWU".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_malformed_token_ids_before_making_rpc_requests() {
+        let server = MockServer::start().await;
+        let snapshot = TezosSnapshot::new(&server.uri(), storage(), 0, 1).unwrap();
+        let processor = TezosChainProcessor::new(&server.uri(), storage(), 0).unwrap();
+        let mut invalid = token(CONTRACT, 0);
+        invalid.token_id = "12abc".into();
+
+        for result in [
+            snapshot.get_uri(&invalid).await,
+            processor.get_uri(&invalid).await,
+        ] {
+            let error = result.unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<tezos_core::Error>(),
+                Some(tezos_core::Error::InvalidIntegerString)
+            ));
+        }
+        assert!(snapshot.block_reference().is_none());
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn concurrent_tokens_share_discovery_for_their_contract_at_one_block() {
+        const OTHER: &str = "KT1QTcAXeefhJ3iXLurRt81WRKdv7YqyYFmo";
+        let server = MockServer::start().await;
+        head(BLOCK).mount(&server).await;
+        script(BLOCK, CONTRACT, 42).mount(&server).await;
+        script(BLOCK, OTHER, 43).mount(&server).await;
+        key(BLOCK, 42, 0, "ipfs://first").mount(&server).await;
+        key(BLOCK, 42, 1, "ipfs://second").mount(&server).await;
+        key(BLOCK, 43, 0, "ipfs://other").mount(&server).await;
+
+        let snapshot = TezosSnapshot::new(&server.uri(), storage(), 0, 3).unwrap();
+        let first = token(CONTRACT, 0);
+        let second = token(CONTRACT, 1);
+        let other = token(OTHER, 0);
+        let (first, second, other) = tokio::try_join!(
+            snapshot.get_uri(&first),
+            snapshot.get_uri(&second),
+            snapshot.get_uri(&other),
+        )
+        .unwrap();
+        assert_eq!(
+            (first.as_str(), second.as_str(), other.as_str()),
+            ("ipfs://first", "ipfs://second", "ipfs://other")
+        );
+        assert_eq!(snapshot.block_reference().as_deref(), Some(BLOCK));
+    }
+
+    #[tokio::test]
+    async fn retries_failed_discovery_at_the_pinned_block_and_keeps_it_on_key_failure() {
+        let server = MockServer::start().await;
+        head(BLOCK).mount(&server).await;
+        script_request(BLOCK, CONTRACT)
+            .respond_with(ResponseTemplate::new(503).set_body_string("Temporarily unavailable"))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        script(BLOCK, CONTRACT, 42).mount(&server).await;
+        key_request(BLOCK, 42, 0)
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+        key(BLOCK, 42, 1, "ipfs://available").mount(&server).await;
+
+        let snapshot = TezosSnapshot::new(&server.uri(), storage(), 0, 3).unwrap();
+        let first = token(CONTRACT, 0);
+        let other = token(CONTRACT, 1);
+        assert!(
+            snapshot
+                .get_uri(&first)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("discover")
+        );
+        assert!(
+            snapshot
+                .get_uri(&first)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("read")
+        );
+        assert_eq!(snapshot.get_uri(&other).await.unwrap(), "ipfs://available");
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_block_hash_then_resolves_head_again() {
+        let server = MockServer::start().await;
+        // The SDK accepts this prefix and length before decoding the hash.
+        head(&format!("B{}", "/".repeat(50)))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        head(BLOCK).mount(&server).await;
+        script(BLOCK, CONTRACT, 42).mount(&server).await;
+        key(BLOCK, 42, 1, "ipfs://available").mount(&server).await;
+
+        let snapshot = TezosSnapshot::new(&server.uri(), storage(), 0, 2).unwrap();
+        let error = snapshot.get_uri(&token(CONTRACT, 0)).await.unwrap_err();
+        assert_eq!(error.to_string(), "Invalid Tezos block hash");
+        assert!(snapshot.block_reference().is_none());
+        assert_eq!(
+            snapshot.get_uri(&token(CONTRACT, 1)).await.unwrap(),
+            "ipfs://available"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_releases_the_discovery_slot_for_the_next_token() {
+        let server = MockServer::start().await;
+        let started = Arc::new(Notify::new());
+        head(BLOCK).mount(&server).await;
+        script_request(BLOCK, CONTRACT)
+            .respond_with({
+                let started = Arc::clone(&started);
+                move |_: &Request| {
+                    started.notify_one();
+                    ResponseTemplate::new(503).set_delay(Duration::from_secs(30))
+                }
+            })
+            .up_to_n_times(1)
+            .with_priority(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        script(BLOCK, CONTRACT, 42).mount(&server).await;
+        key(BLOCK, 42, 1, "ipfs://available").mount(&server).await;
+
+        let snapshot = TezosSnapshot::new(&server.uri(), storage(), 0, 2).unwrap();
+        {
+            let first = token(CONTRACT, 0);
+            let request = snapshot.get_uri(&first);
+            tokio::pin!(request);
+            tokio::select! {
+                result = &mut request => panic!("Discovery completed before cancellation: {result:?}"),
+                notified = tokio::time::timeout(Duration::from_secs(5), started.notified()) => notified.unwrap(),
+            }
+        }
+        assert_eq!(
+            snapshot.get_uri(&token(CONTRACT, 1)).await.unwrap(),
+            "ipfs://available"
+        );
+    }
+
+    #[tokio::test]
+    async fn standalone_processor_uses_current_head_for_each_token() {
+        let server = MockServer::start().await;
+        head(BLOCK).expect(0).mount(&server).await;
+        script("head", CONTRACT, 42).expect(2).mount(&server).await;
+        key("head", 42, 0, "ipfs://first").mount(&server).await;
+        key("head", 42, 1, "ipfs://second").mount(&server).await;
+
+        let processor = TezosChainProcessor::new(&server.uri(), storage(), 0).unwrap();
+        assert_eq!(
+            processor.get_uri(&token(CONTRACT, 0)).await.unwrap(),
+            "ipfs://first"
+        );
+        assert_eq!(
+            processor.get_uri(&token(CONTRACT, 1)).await.unwrap(),
+            "ipfs://second"
+        );
+    }
+
+    #[tokio::test]
+    async fn head_failure_does_not_expose_credentials_in_gateway_body_or_transport_error() {
+        const KEY: &str = "not-a-real-tezos-key";
+        let server = MockServer::start().await;
+        let head_route = format!("/v2/{KEY}{HEAD_PATH}");
+        Mock::given(method("GET"))
+            .and(path(&head_route))
+            .respond_with(ResponseTemplate::new(503).set_body_json(json!([
+                {"kind": "temporary", "id": "proxy.unavailable", "message": &head_route}
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let snapshot =
+            TezosSnapshot::new(&format!("{}/v2/{KEY}", server.uri()), storage(), 0, 1).unwrap();
+        let token = token(CONTRACT, 0);
+        let error = snapshot.get_uri(&token).await.unwrap_err();
+        assert!(format!("{error:#}").contains("Tezos RPC rejected the request"));
+        assert!(!format!("{error:?}").contains(KEY));
+
+        drop(server);
+        let error = snapshot.get_uri(&token).await.unwrap_err();
+        assert!(format!("{error:#}").contains("Could not resolve Tezos head"));
+        assert!(!format!("{error:?}").contains(KEY));
     }
 }
 
