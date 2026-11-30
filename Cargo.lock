@@ -5097,7 +5097,7 @@ dependencies = [
 [[package]]
 name = "tezos-contract"
 version = "0.4.4"
-source = "git+https://github.com/0xmichalis/tezos-rust-sdk?rev=bf4c8b232a2dd84810ee133a2f1e0193aa7c9471#bf4c8b232a2dd84810ee133a2f1e0193aa7c9471"
+source = "git+https://github.com/0xmichalis/tezos-rust-sdk?tag=v0.4.4#66b3a8b82f7732f272d3b23154de28f5a7614b86"
 dependencies = [
  "async-trait",
  "derive_more 0.99.20",
@@ -5110,7 +5110,7 @@ dependencies = [
 [[package]]
 name = "tezos-core"
 version = "0.4.4"
-source = "git+https://github.com/0xmichalis/tezos-rust-sdk?rev=bf4c8b232a2dd84810ee133a2f1e0193aa7c9471#bf4c8b232a2dd84810ee133a2f1e0193aa7c9471"
+source = "git+https://github.com/0xmichalis/tezos-rust-sdk?tag=v0.4.4#66b3a8b82f7732f272d3b23154de28f5a7614b86"
 dependencies = [
  "blake2",
  "bs58 0.4.0",
@@ -5128,7 +5128,7 @@ dependencies = [
 [[package]]
 name = "tezos-michelson"
 version = "0.4.4"
-source = "git+https://github.com/0xmichalis/tezos-rust-sdk?rev=bf4c8b232a2dd84810ee133a2f1e0193aa7c9471#bf4c8b232a2dd84810ee133a2f1e0193aa7c9471"
+source = "git+https://github.com/0xmichalis/tezos-rust-sdk?tag=v0.4.4#66b3a8b82f7732f272d3b23154de28f5a7614b86"
 dependencies = [
  "chrono",
  "derive_more 0.99.20",
@@ -5144,7 +5144,7 @@ dependencies = [
 [[package]]
 name = "tezos-operation"
 version = "0.4.4"
-source = "git+https://github.com/0xmichalis/tezos-rust-sdk?rev=bf4c8b232a2dd84810ee133a2f1e0193aa7c9471#bf4c8b232a2dd84810ee133a2f1e0193aa7c9471"
+source = "git+https://github.com/0xmichalis/tezos-rust-sdk?tag=v0.4.4#66b3a8b82f7732f272d3b23154de28f5a7614b86"
 dependencies = [
  "chrono",
  "derive_more 0.99.20",
@@ -5158,7 +5158,7 @@ dependencies = [
 [[package]]
 name = "tezos-rpc"
 version = "0.4.4"
-source = "git+https://github.com/0xmichalis/tezos-rust-sdk?rev=bf4c8b232a2dd84810ee133a2f1e0193aa7c9471#bf4c8b232a2dd84810ee133a2f1e0193aa7c9471"
+source = "git+https://github.com/0xmichalis/tezos-rust-sdk?tag=v0.4.4#66b3a8b82f7732f272d3b23154de28f5a7614b86"
 dependencies = [
  "async-trait",
  "chrono",
