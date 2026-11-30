@@ -1,8 +1,10 @@
 use std::collections::HashSet;
+use std::num::NonZeroUsize;
 use std::sync::atomic::Ordering;
 
 use anyhow::{Context, anyhow};
 use async_trait::async_trait;
+use futures_util::{StreamExt, pin_mut, stream};
 use tracing::{debug, error, info, warn};
 
 use crate::content::extra::fetch_and_write_extra;
@@ -307,30 +309,24 @@ pub trait NFTChainProcessor {
     fn http_client(&self) -> &crate::httpclient::HttpClient;
 }
 
-/// Fetch metadata from `token_uri`; if that fails and a previous run saved
-/// metadata.json for this token, use that copy instead. The fetch error is
-/// returned when neither is available or the local copy cannot be parsed.
-async fn fetch_metadata_or_local<C>(
+/// Recover a failed remote fetch using the last copy saved for this token.
+async fn use_local_metadata<C>(
     processor: &C,
-    token_uri: &str,
     token: &C::ContractTokenId,
+    fetch_error: anyhow::Error,
 ) -> anyhow::Result<C::Metadata>
 where
     C: NFTChainProcessor,
     C::Metadata: serde::de::DeserializeOwned,
 {
-    let fetch_error = match processor.fetch_metadata(token_uri).await {
-        Ok(metadata) => return Ok(metadata),
-        Err(e) => e,
-    };
-
     let Some(output_path) = processor.output_path() else {
         return Err(fetch_error);
     };
     match read_metadata(token, output_path).await {
         Ok(Some(metadata)) => {
             warn!(
-                "Failed to fetch metadata for {token}, using previously saved copy: {fetch_error}"
+                "Failed to fetch metadata for {token}, using previously saved copy: {}",
+                redact_urls(&fetch_error.to_string())
             );
             Ok(metadata)
         }
@@ -355,24 +351,69 @@ where
     C::Metadata: serde::Serialize + serde::de::DeserializeOwned,
     FExtraUri: Fn(&C::Metadata) -> Option<&str>,
 {
+    process_nfts_with_concurrency(
+        processor,
+        tokens,
+        config,
+        get_extra_content_uri,
+        task_id,
+        NonZeroUsize::MIN,
+    )
+    .await
+}
+
+pub(crate) async fn process_nfts_with_concurrency<C, FExtraUri>(
+    processor: std::sync::Arc<C>,
+    tokens: Vec<C::ContractTokenId>,
+    config: crate::ProcessManagementConfig,
+    get_extra_content_uri: FExtraUri,
+    task_id: Option<String>,
+    nft_concurrency: NonZeroUsize,
+) -> anyhow::Result<(crate::ArchiveOutcome, crate::IpfsOutcome)>
+where
+    C: NFTChainProcessor + Sync + Send + 'static,
+    C::ContractTokenId: ContractTokenInfo,
+    C::Metadata: serde::Serialize + serde::de::DeserializeOwned,
+    FExtraUri: Fn(&C::Metadata) -> Option<&str>,
+{
     let mut files = Vec::new();
     let mut token_pin_mappings = Vec::new();
     let mut archive_errors = Vec::new();
     let mut ipfs_errors = Vec::new();
 
-    for token in tokens {
+    // The ordered buffer holds both pending and completed reads. Dropping it
+    // on shutdown or error also drops pending futures.
+    let token_count = tokens.len();
+    let reads = stream::iter(tokens)
+        .map(|token| {
+            let processor = &*processor;
+            async move {
+                debug!("Processing {}", token);
+
+                let result = match processor.get_uri(&token).await {
+                    Ok(uri) => {
+                        let metadata = processor.fetch_metadata(&uri).await;
+                        Ok((uri, metadata))
+                    }
+                    Err(error) => Err(error),
+                };
+                (token, result)
+            }
+        })
+        .buffered(nft_concurrency.get());
+    pin_mut!(reads);
+
+    for _ in 0..token_count {
         check_shutdown_signal(&config)?;
 
-        debug!("Processing {}", token);
-
-        // Get token URI first
-        let token_uri = match process(
-            processor.get_uri(&token).await,
+        let (token, read) = reads.next().await.expect("One read result per token");
+        let (token_uri, metadata) = match process(
+            read,
             format!("Failed to get token URI for {token}"),
             config.exit_on_error,
             &mut archive_errors,
         )? {
-            Some(uri) => uri,
+            Some(read) => read,
             None => {
                 // Token URI fetch failure affects both archive and IPFS operations
                 // The error was already added to archive_errors by the process function
@@ -384,11 +425,13 @@ where
             }
         };
 
-        // Fetch metadata using the token URI, falling back to the copy a previous
-        // run saved so a transient gateway failure does not fail a token whose
-        // content is already on disk.
+        // Read the local fallback in input order so duplicates see earlier writes.
+        let metadata = match metadata {
+            Ok(metadata) => Ok(metadata),
+            Err(error) => use_local_metadata(&*processor, &token, error).await,
+        };
         let metadata = match process(
-            fetch_metadata_or_local(&*processor, &token_uri, &token).await,
+            metadata,
             format!("Failed to fetch metadata for {token}"),
             config.exit_on_error,
             &mut archive_errors,
@@ -1779,6 +1822,293 @@ mod process_nfts_tests {
             assert_eq!(pin_response.id, "test-request-id");
             assert_matches!(pin_response.status, crate::ipfs::PinResponseStatus::Pinned);
         }
+    }
+}
+
+#[cfg(test)]
+mod process_nfts_with_concurrency_tests {
+    use super::*;
+    use crate::chain::common::ContractTokenId;
+    use crate::httpclient::HttpClient;
+    use crate::ipfs::IpfsPinningClient;
+    use crate::{DEFAULT_MAX_CONTENT_REQUEST_RETRIES, ProcessManagementConfig};
+    use std::collections::VecDeque;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+    use tempfile::TempDir;
+    use tokio::sync::oneshot;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+
+    const CID: &str = "QmYwAPJzv5CZsnAzt8auVZRn5JYhG7qFSrAoc2jDRZc1G5";
+    const URL_KEY: &str = "sentinel-not-a-real-key";
+    type Metadata = anyhow::Result<String>;
+
+    struct ControlledReads {
+        output: PathBuf,
+        pins: Vec<Box<dyn IpfsPinningProvider>>,
+        http_client: HttpClient,
+        started: Mutex<Vec<String>>,
+        metadata: Mutex<VecDeque<oneshot::Receiver<Metadata>>>,
+    }
+
+    impl ControlledReads {
+        fn new(output: &Path, reads: usize) -> (Self, Vec<oneshot::Sender<Metadata>>) {
+            let (senders, receivers) = (0..reads).map(|_| oneshot::channel()).unzip();
+            let processor = Self {
+                output: output.to_owned(),
+                pins: Vec::new(),
+                http_client: HttpClient::new(),
+                started: Mutex::new(Vec::new()),
+                metadata: Mutex::new(receivers),
+            };
+            (processor, senders)
+        }
+    }
+
+    #[async_trait]
+    impl NFTChainProcessor for ControlledReads {
+        type Metadata = String;
+        type ContractTokenId = ContractTokenId;
+        type RpcClient = ();
+
+        async fn get_uri(&self, token: &ContractTokenId) -> anyhow::Result<String> {
+            self.started.lock().unwrap().push(token.token_id.clone());
+            anyhow::ensure!(
+                token.token_id != "bad-uri",
+                "RPC rejected https://rpc.example.invalid/{URL_KEY}"
+            );
+            Ok(format!("ipfs://{CID}/{}", token.token_id))
+        }
+
+        async fn fetch_metadata(&self, _token_uri: &str) -> Metadata {
+            let ready = self.metadata.lock().unwrap().pop_front().unwrap();
+            ready.await.unwrap()
+        }
+
+        fn collect_urls(_: &String) -> Vec<(String, Options)> {
+            Vec::new()
+        }
+
+        fn ipfs_pinning_providers(&self) -> &[Box<dyn IpfsPinningProvider>] {
+            &self.pins
+        }
+
+        fn output_path(&self) -> Option<&Path> {
+            Some(&self.output)
+        }
+
+        fn http_client(&self) -> &HttpClient {
+            &self.http_client
+        }
+    }
+
+    fn tokens(ids: &[&str]) -> Vec<ContractTokenId> {
+        ids.iter()
+            .map(|id| ContractTokenId {
+                address: "0x1234567890123456789012345678901234567890".to_string(),
+                chain_name: "eip155:1".to_string(),
+                token_id: id.to_string(),
+            })
+            .collect()
+    }
+
+    fn config(exit_on_error: bool) -> ProcessManagementConfig {
+        ProcessManagementConfig {
+            exit_on_error,
+            shutdown_flag: None,
+            max_content_request_retries: DEFAULT_MAX_CONTENT_REQUEST_RETRIES,
+        }
+    }
+
+    #[tokio::test]
+    async fn bounds_lookahead_and_preserves_duplicate_fallback_and_pin_order() {
+        let out = TempDir::new().unwrap();
+        let pinning = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/pins"))
+            .respond_with(ResponseTemplate::new(202).set_body_json(serde_json::json!({
+                "requestid": "queued-id",
+                "status": "queued",
+                "created": "2025-01-01T00:00:00Z",
+                "pin": {"cid": CID}
+            })))
+            .expect(3)
+            .mount(&pinning)
+            .await;
+        let (mut processor, reads) = ControlledReads::new(out.path(), 3);
+        processor
+            .pins
+            .push(Box::new(IpfsPinningClient::new(pinning.uri(), None)));
+        let processor = Arc::new(processor);
+        let [first, duplicate, last] = reads.try_into().unwrap();
+        let tokens = tokens(&["1", "1", "3"]);
+        let backup = process_nfts_with_concurrency(
+            processor.clone(),
+            tokens.clone(),
+            config(true),
+            |_| None,
+            None,
+            NonZeroUsize::new(2).unwrap(),
+        );
+        pin_mut!(backup);
+
+        assert!(futures_util::poll!(&mut backup).is_pending());
+        assert_eq!(*processor.started.lock().unwrap(), ["1", "1"]);
+        duplicate
+            .send(Err(anyhow!("Metadata unavailable")))
+            .unwrap();
+        assert!(futures_util::poll!(&mut backup).is_pending());
+        assert_eq!(*processor.started.lock().unwrap(), ["1", "1"]);
+        assert!(out.path().read_dir().unwrap().next().is_none());
+        assert!(pinning.received_requests().await.unwrap().is_empty());
+
+        first.send(Ok("first".into())).unwrap();
+        last.send(Ok("last".into())).unwrap();
+        let (archive, ipfs) = backup.await.unwrap();
+        assert_eq!(*processor.started.lock().unwrap(), ["1", "1", "3"]);
+        let written = archive.files.iter().map(|file| {
+            let dir = file.parent().unwrap();
+            dir.file_name().unwrap().to_str().unwrap()
+        });
+        assert_eq!(written.collect::<Vec<_>>(), ["1", "1", "3"]);
+        assert_eq!(
+            read_metadata::<String>(&tokens[0], out.path())
+                .await
+                .unwrap(),
+            Some("first".into())
+        );
+        let pins = pinning.received_requests().await.unwrap();
+        let pinned = pins.iter().map(|request| {
+            let body: serde_json::Value = request.body_json().unwrap();
+            body["meta"]["token_id"].as_str().unwrap().to_owned()
+        });
+        assert_eq!(pinned.collect::<Vec<_>>(), ["1", "1", "3"]);
+        assert_eq!(ipfs.pin_requests.len(), 3);
+        assert!(archive.errors.is_empty());
+        assert!(ipfs.errors.is_empty());
+    }
+
+    #[tokio::test]
+    async fn continues_after_read_errors_and_reports_them_in_input_order() {
+        let out = TempDir::new().unwrap();
+        let (processor, reads) = ControlledReads::new(out.path(), 2);
+        let processor = Arc::new(processor);
+        let [first, last] = reads.try_into().unwrap();
+        let backup = process_nfts_with_concurrency(
+            processor.clone(),
+            tokens(&["1", "bad-uri", "3"]),
+            config(false),
+            |_| None,
+            None,
+            NonZeroUsize::new(2).unwrap(),
+        );
+        pin_mut!(backup);
+
+        assert!(futures_util::poll!(&mut backup).is_pending());
+        assert_eq!(*processor.started.lock().unwrap(), ["1", "bad-uri"]);
+        first
+            .send(Err(anyhow!(
+                "Gateway rejected https://example.invalid/{URL_KEY}"
+            )))
+            .unwrap();
+        last.send(Ok("last".into())).unwrap();
+        let (archive, ipfs) = backup.await.unwrap();
+        assert_eq!(archive.files.len(), 1);
+        assert!(archive.files[0].ends_with("3/metadata.json"));
+        assert_eq!(archive.errors, ipfs.errors);
+        let [fetch_error, uri_error] = &archive.errors[..] else {
+            panic!("Expected one metadata error and one URI error");
+        };
+        assert!(fetch_error.starts_with("Failed to fetch metadata"));
+        assert!(uri_error.starts_with("Failed to get token URI"));
+        for error in &archive.errors {
+            assert!(!error.contains(URL_KEY));
+            assert!(error.ends_with("[redacted URL]"));
+        }
+    }
+
+    #[tokio::test]
+    async fn fail_fast_keeps_earlier_writes_and_cancels_pending_reads() {
+        let out = TempDir::new().unwrap();
+        let (processor, reads) = ControlledReads::new(out.path(), 3);
+        let [first, failed, pending] = reads.try_into().unwrap();
+        let backup = process_nfts_with_concurrency(
+            Arc::new(processor),
+            tokens(&["1", "2", "3"]),
+            config(true),
+            |_| None,
+            None,
+            NonZeroUsize::new(3).unwrap(),
+        );
+        pin_mut!(backup);
+
+        assert!(futures_util::poll!(&mut backup).is_pending());
+        failed.send(Err(anyhow!("Metadata unavailable"))).unwrap();
+        assert!(futures_util::poll!(&mut backup).is_pending());
+        first.send(Ok("first".into())).unwrap();
+        let error = backup.await.unwrap_err().to_string();
+        assert!(error.contains("(token ID 2): Metadata unavailable"));
+        assert!(pending.is_closed());
+        let tokens = tokens(&["1", "2", "3"]);
+        assert_eq!(
+            read_metadata::<String>(&tokens[0], out.path())
+                .await
+                .unwrap(),
+            Some("first".into())
+        );
+        for token in &tokens[1..] {
+            assert_eq!(
+                read_metadata::<String>(token, out.path()).await.unwrap(),
+                None
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_stops_at_token_boundary_and_cancels_pending_reads() {
+        let out = TempDir::new().unwrap();
+        let (processor, reads) = ControlledReads::new(out.path(), 3);
+        let processor = Arc::new(processor);
+        let [first, pending, _unstarted] = reads.try_into().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let backup = process_nfts_with_concurrency(
+            processor.clone(),
+            tokens(&["1", "2", "3"]),
+            ProcessManagementConfig {
+                shutdown_flag: Some(shutdown.clone()),
+                ..config(false)
+            },
+            |_| None,
+            None,
+            NonZeroUsize::new(2).unwrap(),
+        );
+        pin_mut!(backup);
+
+        assert!(futures_util::poll!(&mut backup).is_pending());
+        assert_eq!(*processor.started.lock().unwrap(), ["1", "2"]);
+        shutdown.store(true, Ordering::Relaxed);
+        first.send(Ok("first".into())).unwrap();
+        let error = backup.await.unwrap_err().to_string();
+        assert!(error.contains("shutdown signal"));
+        assert_eq!(*processor.started.lock().unwrap(), ["1", "2"]);
+        assert!(pending.is_closed());
+        let tokens = tokens(&["1", "2"]);
+        assert_eq!(
+            read_metadata::<String>(&tokens[0], out.path())
+                .await
+                .unwrap(),
+            Some("first".into())
+        );
+        assert_eq!(
+            read_metadata::<String>(&tokens[1], out.path())
+                .await
+                .unwrap(),
+            None
+        );
     }
 }
 

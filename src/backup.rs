@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -8,9 +9,11 @@ use tracing::{Instrument, info, warn};
 use crate::chain::common::ContractTokenId;
 use crate::chain::evm::EvmChainProcessor;
 use crate::chain::tezos::TezosChainProcessor;
-use crate::chain::{process_nfts, size_nfts};
+use crate::chain::{process_nfts_with_concurrency, size_nfts};
 use crate::size::format_size;
 use crate::types::{ArchiveOutcome, BackupConfig, IpfsOutcome, TokenPinMapping};
+
+const MAX_NFT_CONCURRENCY: usize = 8;
 
 impl BackupConfig {
     /// Validates that the backup configuration has at least one storage option enabled
@@ -31,10 +34,30 @@ impl BackupConfig {
         self,
         span: Option<tracing::Span>,
     ) -> Result<(ArchiveOutcome, IpfsOutcome)> {
+        self.backup_with_nft_concurrency(span, NonZeroUsize::MIN)
+            .await
+    }
+
+    /// Back up tokens with up to `nft_concurrency` NFT reads in flight per chain.
+    /// Supports limits from 1 through 8. File writes and pin requests follow
+    /// token input order.
+    pub async fn backup_with_nft_concurrency(
+        self,
+        span: Option<tracing::Span>,
+        nft_concurrency: NonZeroUsize,
+    ) -> Result<(ArchiveOutcome, IpfsOutcome)> {
+        anyhow::ensure!(
+            nft_concurrency.get() <= MAX_NFT_CONCURRENCY,
+            "NFT concurrency must be between 1 and {MAX_NFT_CONCURRENCY}"
+        );
+
         // Validate backup configuration
         self.validate()?;
 
-        async fn backup_inner(cfg: BackupConfig) -> Result<(ArchiveOutcome, IpfsOutcome)> {
+        async fn backup_inner(
+            cfg: BackupConfig,
+            nft_concurrency: NonZeroUsize,
+        ) -> Result<(ArchiveOutcome, IpfsOutcome)> {
             info!(
                 "Protection requested: download to disk={}, pin to IPFS={}",
                 cfg.storage_config.output_path.is_some(),
@@ -75,12 +98,13 @@ impl BackupConfig {
                             cfg.process_config.max_content_request_retries,
                         )?);
                         let process_config = cfg.process_config.clone();
-                        process_nfts(
+                        process_nfts_with_concurrency(
                             processor,
                             tokens,
                             process_config,
                             |metadata| metadata.artifact_uri.as_deref(),
                             cfg.task_id.clone(),
+                            nft_concurrency,
                         )
                         .await?
                     } else {
@@ -93,12 +117,13 @@ impl BackupConfig {
                             .await?,
                         );
                         let process_config = cfg.process_config.clone();
-                        process_nfts(
+                        process_nfts_with_concurrency(
                             processor,
                             tokens,
                             process_config,
                             |_metadata| None,
                             cfg.task_id.clone(),
+                            nft_concurrency,
                         )
                         .await?
                     };
@@ -149,8 +174,8 @@ impl BackupConfig {
         }
 
         match span {
-            Some(span) => backup_inner(self).instrument(span).await,
-            None => backup_inner(self).await,
+            Some(span) => backup_inner(self, nft_concurrency).instrument(span).await,
+            None => backup_inner(self, nft_concurrency).await,
         }
     }
 
@@ -231,6 +256,44 @@ impl BackupConfig {
             )
         });
         size_inner(self).instrument(derived_span).await
+    }
+}
+
+#[cfg(test)]
+mod backup_with_nft_concurrency_tests {
+    use super::*;
+    use crate::cli::config::create_backup_config;
+    use crate::{ChainConfig, TokenConfig};
+
+    #[tokio::test]
+    async fn validates_the_upper_limit_before_creating_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("backup");
+        let config = || {
+            create_backup_config(
+                ChainConfig(Default::default()),
+                TokenConfig {
+                    chains: Default::default(),
+                },
+                Some(output.clone()),
+                false,
+                false,
+                Vec::new(),
+            )
+        };
+
+        let error = config()
+            .backup_with_nft_concurrency(None, NonZeroUsize::new(9).unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "NFT concurrency must be between 1 and 8");
+        assert!(!output.exists());
+
+        config()
+            .backup_with_nft_concurrency(None, NonZeroUsize::new(8).unwrap())
+            .await
+            .unwrap();
+        assert!(output.is_dir());
     }
 }
 

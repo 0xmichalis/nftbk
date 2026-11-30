@@ -23,6 +23,18 @@ SQLX_OFFLINE=true cargo run --bin nftbk-cli -- create \
     --output-path nft_backup
 ```
 
+Local backups read one NFT at a time by default. Set `NFTBK_NFT_CONCURRENCY`
+to a value from 1 through 8 to overlap token URI and metadata reads within
+each chain. File writes and pin requests follow token input order.
+
+```sh
+NFTBK_NFT_CONCURRENCY=4 SQLX_OFFLINE=true cargo run --bin nftbk-cli -- create \
+    --tokens-config-path config_tokens.toml \
+    --output-path nft_backup
+```
+
+Rust callers can opt in with `BackupConfig::backup_with_nft_concurrency`.
+
 To request a backup from a running server instead:
 
 ```sh

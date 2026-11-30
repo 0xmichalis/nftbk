@@ -1,10 +1,23 @@
+use std::env::VarError;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use tracing::error;
 
 use crate::cli::config::{create_backup_config, load_config, load_token_config};
-use crate::envvar::ProcessEnv;
+use crate::envvar::{Env, ProcessEnv};
+
+fn nft_concurrency(env: &impl Env) -> Result<NonZeroUsize> {
+    const VAR: &str = "NFTBK_NFT_CONCURRENCY";
+    match env.var(VAR) {
+        Ok(value) => value
+            .parse()
+            .with_context(|| format!("{VAR} must be a positive integer")),
+        Err(VarError::NotPresent) => Ok(NonZeroUsize::MIN),
+        Err(VarError::NotUnicode(_)) => bail!("{VAR} must be a positive integer"),
+    }
+}
 
 pub async fn run(
     config_path: PathBuf,
@@ -14,6 +27,7 @@ pub async fn run(
     exit_on_error: bool,
     pin_on_ipfs: bool,
 ) -> Result<()> {
+    let nft_concurrency = nft_concurrency(&ProcessEnv)?;
     let token_config = load_token_config(&tokens_config_path).await?;
     let config = load_config(config_path.as_path())?;
     let chain_config = config.chain_config(&ProcessEnv)?;
@@ -39,7 +53,9 @@ pub async fn run(
         },
     );
 
-    let (archive_out, ipfs_out) = backup_config.backup(None).await?;
+    let (archive_out, ipfs_out) = backup_config
+        .backup_with_nft_concurrency(None, nft_concurrency)
+        .await?;
 
     // Write combined error log to file if present
     let mut merged = Vec::new();
@@ -62,6 +78,33 @@ pub async fn run(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod nft_concurrency_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn defaults_to_serial_and_accepts_opt_in() {
+        assert_eq!(nft_concurrency(&HashMap::new()).unwrap().get(), 1);
+        let env = HashMap::from([("NFTBK_NFT_CONCURRENCY", "8")]);
+        assert_eq!(nft_concurrency(&env).unwrap().get(), 8);
+    }
+
+    #[test]
+    fn rejects_zero_and_invalid_values_without_echoing_them() {
+        const SENTINEL: &str = "sentinel-not-a-real-key";
+        for value in ["0", "-1", SENTINEL] {
+            let env = HashMap::from([("NFTBK_NFT_CONCURRENCY", value)]);
+            let error = nft_concurrency(&env).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "NFTBK_NFT_CONCURRENCY must be a positive integer"
+            );
+            assert!(!format!("{error:?}").contains(SENTINEL));
+        }
+    }
 }
 
 #[cfg(test)]
