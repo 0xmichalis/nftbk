@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use tokio::fs;
 use tracing::{debug, info};
 
+use crate::errors::endpoint_host;
 use crate::httpclient::HttpClient;
 use crate::httpclient::stream::{stream_gzip_http_to_file, stream_http_to_file};
 
@@ -96,7 +97,8 @@ async fn fetch_croquet_challenge_content_with_base_url(
         let status = response.status();
         if !status.is_success() {
             return Err(anyhow::anyhow!(
-                "Failed to fetch content from [redacted URL] (status: {status})"
+                "Failed to fetch {source_file} from {} (HTTP {status})",
+                endpoint_host(base_url)
             ));
         }
         if is_gzipped {
@@ -105,18 +107,14 @@ async fn fetch_croquet_challenge_content_with_base_url(
             stream_http_to_file(response, &file_path).await?;
         }
         files_created.push(file_path.clone());
-        info!(
-            "Saved {} from {}",
-            target_file,
-            crate::errors::endpoint_host(&url)
-        );
+        info!("Saved {} from {}", target_file, endpoint_host(base_url));
     }
 
     Ok(files_created)
 }
 
 #[cfg(test)]
-mod tests {
+mod fetch_croquet_challenge_tests {
     use super::*;
     use tempfile::TempDir;
     use wiremock::matchers::{method, path};
@@ -210,6 +208,35 @@ mod tests {
             4,
             "Should return exactly 4 files for croquet challenge content"
         );
+    }
+
+    #[tokio::test]
+    async fn status_error_names_file_and_host_without_exposing_base_url() {
+        let mock_server = MockServer::start().await;
+        let temp_dir = setup_test_dir().await;
+        let sentinel = "croquet-credential-sentinel";
+        let base_url = format!("{}/{sentinel}", mock_server.uri());
+        Mock::given(method("GET"))
+            .and(path(format!("/{sentinel}/bb0101/Build/bb0101.data.gz")))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let error = fetch_croquet_challenge(
+            temp_dir.path(),
+            "0x2A86C5466f088caEbf94e071a77669BAe371CD87",
+            "25811853076941608055270457512038717433705462539422789705262203111341130500780",
+            Some(&base_url),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Failed to fetch bb0101.data.gz from 127.0.0.1 (HTTP 403 Forbidden)"
+        );
+        assert!(!format!("{error:?}").contains(sentinel));
     }
 
     #[tokio::test]

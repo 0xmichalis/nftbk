@@ -13,6 +13,7 @@ use tracing::debug;
 use crate::chain::ContractTokenInfo;
 use crate::chain::common::{ContractTokenId, NFTAttribute};
 use crate::content::Options;
+use crate::errors::endpoint_host;
 use crate::httpclient::HttpClient;
 use crate::ipfs::IpfsPinningProvider;
 use crate::types::StorageConfig;
@@ -228,10 +229,7 @@ impl crate::chain::NFTChainProcessor for EvmChainProcessor {
     type RpcClient = EvmProvider;
 
     async fn fetch_metadata(&self, token_uri: &str) -> anyhow::Result<Self::Metadata> {
-        debug!(
-            "Fetching metadata from {}",
-            crate::errors::endpoint_host(token_uri)
-        );
+        debug!("Fetching metadata from {}", endpoint_host(token_uri));
         let bytes = self.http_client.fetch(token_uri).await?;
         let metadata: NFTMetadata = serde_json::from_slice(&bytes)?;
         Ok(metadata)

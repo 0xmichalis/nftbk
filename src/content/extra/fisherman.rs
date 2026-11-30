@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use tokio::fs;
 use tracing::{debug, info, warn};
 
+use crate::errors::endpoint_host;
 use crate::httpclient::HttpClient;
 use crate::httpclient::stream::stream_http_to_file;
 
@@ -80,7 +81,7 @@ async fn fetch_the_fisherman_content(
                 }
                 stream_http_to_file(response, &file_path).await?;
                 files_created.push(file_path.clone());
-                info!("Saved {} from {}", file, crate::errors::endpoint_host(&url));
+                info!("Saved {} from {}", file, endpoint_host(&url));
             }
             Err(e) => {
                 warn!("Failed to download {}: {}", file, e);
