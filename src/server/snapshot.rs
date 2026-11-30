@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, hash_map::Entry};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
@@ -11,7 +11,7 @@ use crate::StorageConfig;
 use crate::chain::NFTChainProcessor;
 use crate::chain::common::ContractTokenId;
 use crate::chain::evm::EvmChainProcessor;
-use crate::chain::tezos::TezosChainProcessor;
+use crate::chain::tezos::TezosSnapshot;
 use crate::httpclient::HttpClient;
 use crate::ipfs::url::extract_ipfs_cid;
 use crate::server::AppState;
@@ -52,28 +52,40 @@ pub fn new_item(backup_id: &str, nft: Nft) -> Item {
 
 pub async fn observe(state: &AppState, claim: &Claim, item: &mut Item) -> Result<()> {
     let client = HttpClient::new().with_max_retries(state.max_content_request_retries);
-    observe_item(state, claim, item, &client).await
+    observe_item(state, claim, item, &client, &mut HashMap::new(), 1).await
 }
 
-async fn observe_item(
-    state: &AppState,
+async fn observe_item<'a>(
+    state: &'a AppState,
     claim: &Claim,
     item: &mut Item,
     client: &HttpClient,
+    tezos: &mut HashMap<&'a str, TezosSnapshot>,
+    token_count: usize,
 ) -> Result<()> {
-    let rpc = state
+    let (chain_id, rpc) = state
         .chain_config
         .0
-        .get(&item.nft.chain_id)
+        .get_key_value(&item.nft.chain_id)
         .context("Chain is not configured")?;
     let storage = StorageConfig {
         output_path: None,
         prune_redundant: false,
         ipfs_pinning_configs: vec![],
     };
-    if item.nft.chain_id.starts_with("tezos:") {
-        let processor = TezosChainProcessor::new(rpc, storage, state.max_content_request_retries)?;
-        observe_with(state, claim, item, &processor, client).await
+    if chain_id.starts_with("tezos:") {
+        let processor = match tezos.entry(chain_id.as_str()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(TezosSnapshot::new(
+                rpc,
+                storage,
+                state.max_content_request_retries,
+                token_count,
+            )?),
+        };
+        observe_with(state, claim, item, processor, client).await?;
+        item.block_reference = processor.block_reference();
+        Ok(())
     } else {
         let processor =
             EvmChainProcessor::new(rpc, storage, state.max_content_request_retries).await?;
@@ -162,6 +174,8 @@ pub async fn capture(state: &AppState, claim: &Claim) -> Result<()> {
         .any(|o| matches!(o, OutputRequest::Archive { .. }));
     let staging = state.storage.stage(claim).await?;
     let client = HttpClient::new().with_max_retries(state.max_content_request_retries);
+    let mut tezos = HashMap::new();
+    let token_count = items.len();
     for item in &mut items {
         if state.shutdown_flag.load(Ordering::SeqCst) {
             bail!("Server is shutting down");
@@ -170,7 +184,9 @@ pub async fn capture(state: &AppState, claim: &Claim) -> Result<()> {
             continue;
         }
         if item.metadata_sha256.is_none() {
-            if let Err(error) = observe_item(state, claim, item, &client).await {
+            if let Err(error) =
+                observe_item(state, claim, item, &client, &mut tezos, token_count).await
+            {
                 item.state = State::Failed;
                 item.error = Some(failure(
                     "metadata_capture_failed",
@@ -384,12 +400,14 @@ pub async fn quote(state: &AppState, claim: &Claim) -> Result<()> {
     let existing: Vec<Item> = serde_json::from_value(context["items"].clone())?;
     let mut plan = vec![];
     let client = HttpClient::new().with_max_retries(state.max_content_request_retries);
+    let mut tezos = HashMap::new();
+    let token_count = specification.nfts.len();
     for nft in &specification.nfts {
         let mut item = if let Some(item) = existing.iter().find(|i| i.nft == *nft) {
             item.clone()
         } else {
             let mut item = new_item("", nft.clone());
-            observe_item(state, claim, &mut item, &client).await?;
+            observe_item(state, claim, &mut item, &client, &mut tezos, token_count).await?;
             item
         };
         for asset in &mut item.assets {
@@ -709,7 +727,72 @@ mod capture_tests {
     };
 
     use super::*;
+    use crate::chain::tezos::rpc_fixture::*;
     use crate::server::database::mock::{MockDatabase, state};
+
+    #[tokio::test]
+    async fn captures_tezos_tokens_at_one_block_per_configured_chain() {
+        const MAINNET: &str = "tezos:NetXdQprcVkpaWU";
+        const GHOSTNET: &str = "tezos:NetXnHfVqm9iesp";
+        let directory = tempfile::tempdir().unwrap();
+        let mainnet = MockServer::start().await;
+        let ghostnet = MockServer::start().await;
+        head(BLOCK).mount(&mainnet).await;
+        script(BLOCK, CONTRACT, 42).mount(&mainnet).await;
+        key(BLOCK, 42, 0, &metadata_uri("mainnet 0"))
+            .mount(&mainnet)
+            .await;
+        key(BLOCK, 42, 1, &metadata_uri("mainnet 1"))
+            .mount(&mainnet)
+            .await;
+        head(NEXT_BLOCK).mount(&ghostnet).await;
+        script(NEXT_BLOCK, CONTRACT, 42).mount(&ghostnet).await;
+        key(NEXT_BLOCK, 42, 0, &metadata_uri("ghostnet 0"))
+            .mount(&ghostnet)
+            .await;
+
+        let nfts = [(MAINNET, "0"), (MAINNET, "1"), (GHOSTNET, "0")].map(|(chain, id)| Nft {
+            chain_id: chain.into(),
+            contract_address: CONTRACT.into(),
+            token_id: id.into(),
+        });
+        let items = nfts.clone().map(|nft| new_item("snapshot", nft));
+        let db = Arc::new(MockDatabase {
+            document: Some(json!({
+                "id": "snapshot", "created_at": Utc::now(), "updated_at": Utc::now(),
+                "state": "running", "nft_count": 3, "captured_count": 0, "failed_count": 0,
+                "archives": [], "pin_sets": [], "operation_id": "op",
+                "manifest_sha256": null, "provenance": "observed"
+            })),
+            operation_context: std::sync::Mutex::new(Some(json!({"items": items}))),
+            ..Default::default()
+        });
+        let mut state = state(db.clone(), directory.path());
+        Arc::make_mut(&mut state.chain_config).0.extend([
+            (MAINNET.into(), mainnet.uri()),
+            (GHOSTNET.into(), ghostnet.uri()),
+        ]);
+        let claim: Claim = serde_json::from_value(json!({
+            "operation": {"id": "op", "kind": "capture", "target_id": "snapshot",
+                "state": "running", "attempts": 1, "created_at": Utc::now(), "updated_at": Utc::now()},
+            "owner_id": "owner", "lease_token": "lease",
+            "specification": {"nfts": nfts, "outputs": [{"type": "archive", "format": "zip"}]},
+            "plan": []
+        })).unwrap();
+
+        capture(&state, &claim).await.unwrap();
+        let blobs = db.blobs.lock().unwrap().clone();
+        assert_eq!(blobs.len(), 4); // Three metadata blobs plus the manifest.
+        let manifest_bytes = state
+            .storage
+            .read(&blobs.last().unwrap().sha256)
+            .await
+            .unwrap();
+        let manifest: Manifest = serde_json::from_slice(&manifest_bytes).unwrap();
+        let item = manifest.items.last().unwrap();
+        assert_eq!(item.nft.chain_id, GHOSTNET);
+        assert_eq!(item.block_reference.as_deref(), Some(NEXT_BLOCK));
+    }
 
     async fn capture_failure(metadata_status: u16, asset_status: u16) -> (Item, bool) {
         let directory = tempfile::tempdir().unwrap();
@@ -806,6 +889,68 @@ mod capture_tests {
         assert!(error.message.contains("[redacted URL]"));
         assert!(!error.message.contains("secret"));
         assert!(!error.message.contains("127.0.0.1"));
+    }
+}
+
+#[cfg(test)]
+mod quote_tests {
+    use std::sync::Arc;
+
+    use serde_json::json;
+    use wiremock::MockServer;
+
+    use super::*;
+    use crate::chain::tezos::rpc_fixture::*;
+    use crate::server::database::mock::{MockDatabase, state};
+    use crate::server::x402::X402Config;
+
+    #[tokio::test]
+    async fn shares_tezos_discovery_for_new_quote_items_and_reuses_existing_items() {
+        const CHAIN: &str = "tezos:NetXdQprcVkpaWU";
+        let directory = tempfile::tempdir().unwrap();
+        let server = MockServer::start().await;
+        head(NEXT_BLOCK).mount(&server).await;
+        script(NEXT_BLOCK, CONTRACT, 42).mount(&server).await;
+        key(NEXT_BLOCK, 42, 0, &metadata_uri("new 0"))
+            .mount(&server)
+            .await;
+        key(NEXT_BLOCK, 42, 1, &metadata_uri("new 1"))
+            .mount(&server)
+            .await;
+
+        let nfts = ["0", "1", "2"].map(|id| Nft {
+            chain_id: CHAIN.into(),
+            contract_address: CONTRACT.into(),
+            token_id: id.into(),
+        });
+        let mut saved = new_item("snapshot", nfts[2].clone());
+        saved.state = State::Ready;
+        saved.block_reference = Some(BLOCK.into());
+        let db = Arc::new(MockDatabase {
+            operation_context: std::sync::Mutex::new(Some(json!({"items": [saved]}))),
+            ..Default::default()
+        });
+        let mut state = state(db.clone(), directory.path());
+        Arc::make_mut(&mut state.chain_config)
+            .0
+            .insert(CHAIN.into(), server.uri());
+        state.x402_config = Some(X402Config::compile(serde_json::from_value(json!({
+            "asset_symbol": "USDC", "base_url": "https://nftbk.example",
+            "recipient_address": "0x0000000000000000000000000000000000000002",
+            "max_timeout_seconds": 300,
+            "facilitator": {"url": "https://facilitator.example", "network": "eip155:84532"},
+            "pricing": {"archive_price_per_gb": "0.1"}
+        })).unwrap()).unwrap());
+        let claim: Claim = serde_json::from_value(json!({
+            "operation": {"id": "op", "kind": "quote", "target_id": "quote",
+                "state": "running", "attempts": 1, "created_at": Utc::now(), "updated_at": Utc::now()},
+            "owner_id": "owner", "lease_token": "lease",
+            "specification": {"nfts": nfts, "outputs": [{"type": "archive", "format": "zip"}]},
+            "plan": []
+        })).unwrap();
+
+        quote(&state, &claim).await.unwrap();
+        assert_eq!(db.blobs.lock().unwrap().len(), 2);
     }
 }
 

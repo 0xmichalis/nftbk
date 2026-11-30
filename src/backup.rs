@@ -8,7 +8,7 @@ use tracing::{Instrument, info, warn};
 
 use crate::chain::common::ContractTokenId;
 use crate::chain::evm::EvmChainProcessor;
-use crate::chain::tezos::TezosChainProcessor;
+use crate::chain::tezos::TezosSnapshot;
 use crate::chain::{process_nfts_with_concurrency, size_nfts};
 use crate::size::format_size;
 use crate::types::{ArchiveOutcome, BackupConfig, IpfsOutcome, TokenPinMapping};
@@ -92,10 +92,11 @@ impl BackupConfig {
 
                 let (archive_out, ipfs_out) =
                     if crate::chain::id::canonical_chain_id(chain_name).starts_with("tezos:") {
-                        let processor = Arc::new(TezosChainProcessor::new(
+                        let processor = Arc::new(TezosSnapshot::new(
                             rpc_url,
                             cfg.storage_config.clone(),
                             cfg.process_config.max_content_request_retries,
+                            tokens.len(),
                         )?);
                         let process_config = cfg.process_config.clone();
                         process_nfts_with_concurrency(
@@ -211,10 +212,11 @@ impl BackupConfig {
 
                 let chain_total =
                     if crate::chain::id::canonical_chain_id(chain_name).starts_with("tezos:") {
-                        let processor = Arc::new(TezosChainProcessor::new(
+                        let processor = Arc::new(TezosSnapshot::new(
                             rpc_url,
                             cfg.storage_config.clone(),
                             cfg.process_config.max_content_request_retries,
+                            tokens.len(),
                         )?);
                         size_nfts(processor, tokens, cfg.process_config.clone(), |metadata| {
                             metadata.artifact_uri.as_deref()
@@ -296,6 +298,77 @@ mod backup_with_nft_concurrency_tests {
                 .unwrap();
         }
         assert!(output.is_dir());
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use serde_json::json;
+    use wiremock::MockServer;
+
+    use super::*;
+    use crate::chain::tezos::NFTMetadata;
+    use crate::chain::tezos::rpc_fixture::*;
+    use crate::types::{ChainConfig, ProcessManagementConfig, StorageConfig, TokenConfig};
+
+    #[tokio::test]
+    async fn tezos_concurrent_backup_and_sizing_each_resolve_a_fresh_head() {
+        const CHAIN: &str = "tezos:NetXdQprcVkpaWU";
+        let server = MockServer::start().await;
+        let directory = tempfile::tempdir().unwrap();
+        let config = || BackupConfig {
+            chain_config: ChainConfig([(CHAIN.into(), server.uri())].into()),
+            token_config: TokenConfig {
+                chains: [(
+                    CHAIN.into(),
+                    vec![format!("{CONTRACT}:0"), format!("{CONTRACT}:1")],
+                )]
+                .into(),
+            },
+            storage_config: StorageConfig {
+                output_path: Some(directory.path().to_owned()),
+                prune_redundant: false,
+                ipfs_pinning_configs: vec![],
+            },
+            process_config: ProcessManagementConfig {
+                exit_on_error: true,
+                shutdown_flag: None,
+                max_content_request_retries: 0,
+            },
+            task_id: None,
+        };
+        {
+            let _head = head(BLOCK).mount_as_scoped(&server).await;
+            script(BLOCK, CONTRACT, 42).mount(&server).await;
+            key(BLOCK, 42, 0, &metadata_uri("before 0"))
+                .mount(&server)
+                .await;
+            key(BLOCK, 42, 1, &metadata_uri("before 1"))
+                .mount(&server)
+                .await;
+
+            let (archive, ipfs) = config()
+                .backup_with_nft_concurrency(None, NonZeroUsize::new(2).unwrap())
+                .await
+                .unwrap();
+            assert!(archive.errors.is_empty());
+            assert!(ipfs.errors.is_empty());
+            assert_eq!(archive.files.len(), 2);
+        }
+
+        head(NEXT_BLOCK).mount(&server).await;
+        script(NEXT_BLOCK, CONTRACT, 43).mount(&server).await;
+        key(NEXT_BLOCK, 43, 0, &metadata_uri("current metadata 0"))
+            .mount(&server)
+            .await;
+        key(NEXT_BLOCK, 43, 1, &metadata_uri("current metadata 1"))
+            .mount(&server)
+            .await;
+
+        let metadata: NFTMetadata =
+            serde_json::from_value(json!({"name": "current metadata 0"})).unwrap();
+        let expected_size = 2 * serde_json::to_vec(&metadata).unwrap().len() as u64;
+        assert_eq!(config().size(None).await.unwrap(), expected_size);
     }
 }
 
