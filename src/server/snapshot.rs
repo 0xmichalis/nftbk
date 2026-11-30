@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::StorageConfig;
 use crate::chain::NFTChainProcessor;
 use crate::chain::common::ContractTokenId;
-use crate::chain::evm::EvmChainProcessor;
+use crate::chain::evm::EvmBackupProcessor;
 use crate::chain::tezos::TezosSnapshot;
 use crate::httpclient::HttpClient;
 use crate::ipfs::url::extract_ipfs_cid;
@@ -88,7 +88,7 @@ async fn observe_item<'a>(
         Ok(())
     } else {
         let processor =
-            EvmChainProcessor::new(rpc, storage, state.max_content_request_retries).await?;
+            EvmBackupProcessor::new(rpc, storage, state.max_content_request_retries).await?;
         observe_with(state, claim, item, &processor, client).await
     }
 }
