@@ -518,22 +518,117 @@ pub async fn build_archive(state: &AppState, claim: &Claim) -> Result<()> {
         fs::copy(state.storage.blob_path(digest)?, target).await?;
     }
     fs::write(contents.join("manifest.json"), &raw).await?;
-    let path = staging.join(format!("archive.{}", archive.format.as_str()));
-    let output = path.clone();
-    let format = archive.format.as_str().to_string();
-    let shutdown = state.shutdown_flag.clone();
-    tokio::task::spawn_blocking(move || {
-        crate::server::archive::zip_backup(&contents, &output, format, Some(shutdown))
-    })
-    .await?
-    .map_err(anyhow::Error::msg)?;
     let blob = state
         .storage
-        .import(state.db.as_ref(), claim, &path)
+        .build_and_import_archive(
+            state.db.as_ref(),
+            claim,
+            contents,
+            archive.format,
+            state.shutdown_flag.clone(),
+        )
         .await?;
     state.db.progress(claim, Progress::Archived(blob)).await?;
     fs::remove_dir_all(staging).await.ok();
     Ok(())
+}
+
+#[cfg(test)]
+mod build_archive_tests {
+    use std::sync::Arc;
+
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    use super::*;
+    use crate::server::archive::ARCHIVE_INTERRUPTED_BY_SHUTDOWN;
+    use crate::server::database::mock::{MockDatabase, state};
+
+    async fn fixture(path: &Path, format: ArchiveFormat) -> (AppState, Arc<MockDatabase>, Claim) {
+        let now = Utc::now();
+        let media = b"archive media";
+        let media_digest = format!("{:x}", Sha256::digest(media));
+        let manifest = serde_json::to_vec(&json!({
+            "version": 1, "backup_id": "snapshot", "created_at": now, "provenance": "observed",
+            "items": [{
+                "id": "item", "backup_id": "snapshot", "state": "ready",
+                "chain_id": "eip155:1", "contract_address": "contract", "token_id": "1",
+                "assets": [{
+                    "id": "asset", "item_id": "item", "role": "image", "path": "assets/image",
+                    "sha256": media_digest, "size_bytes": media.len(), "state": "ready",
+                }],
+            }],
+        }))
+        .unwrap();
+        let digest = format!("{:x}", Sha256::digest(&manifest));
+        let blobs = path.join("blobs");
+        fs::create_dir(&blobs).await.unwrap();
+        fs::write(blobs.join(media_digest), media).await.unwrap();
+        fs::write(blobs.join(&digest), manifest).await.unwrap();
+        let db = Arc::new(MockDatabase {
+            document: Some(json!({
+                "id": "snapshot", "created_at": now, "updated_at": now, "state": "ready",
+                "nft_count": 1, "captured_count": 1, "failed_count": 0, "archives": [],
+                "pin_sets": [], "manifest_sha256": digest, "provenance": "observed",
+            })),
+            operation_context: std::sync::Mutex::new(Some(json!({ "archive": {
+                "id": "archive", "backup_id": "snapshot", "created_at": now, "state": "running",
+                "format": format,
+            }}))),
+            ..Default::default()
+        });
+        let claim = serde_json::from_value(json!({
+            "operation": {
+                "id": "op", "kind": "archive", "target_id": "archive", "state": "running",
+                "attempts": 1, "created_at": now, "updated_at": now,
+            },
+            "owner_id": "owner", "lease_token": "lease", "plan": [],
+        }))
+        .unwrap();
+        (state(db.clone(), path), db, claim)
+    }
+
+    async fn assert_published_archive(format: ArchiveFormat, signature: &[u8]) {
+        let directory = tempfile::tempdir().unwrap();
+        let (state, db, claim) = fixture(directory.path(), format).await;
+
+        build_archive(&state, &claim).await.unwrap();
+
+        let blobs = db.blobs.lock().unwrap().clone();
+        assert_eq!(blobs.len(), 1);
+        let blob = &blobs[0];
+        let bytes = fs::read(directory.path().join(&blob.storage_key))
+            .await
+            .unwrap();
+        assert!(bytes.starts_with(signature));
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        assert_eq!(blob.sha256, digest);
+        assert_eq!(blob.storage_key, format!("blobs/{digest}"));
+        assert_eq!(blob.size_bytes, bytes.len() as u64);
+        assert!(!directory.path().join("staging/op/lease").exists());
+    }
+
+    #[tokio::test]
+    async fn publishes_zip_under_the_sha256_of_its_stored_bytes() {
+        assert_published_archive(ArchiveFormat::Zip, b"PK\x03\x04").await;
+    }
+
+    #[tokio::test]
+    async fn publishes_tar_gz_under_the_sha256_of_its_stored_bytes() {
+        assert_published_archive(ArchiveFormat::TarGz, b"\x1f\x8b").await;
+    }
+
+    #[tokio::test]
+    async fn interrupted_archive_build_does_not_register_a_blob() {
+        let directory = tempfile::tempdir().unwrap();
+        let (state, db, claim) = fixture(directory.path(), ArchiveFormat::TarGz).await;
+        state.shutdown_flag.store(true, Ordering::Relaxed);
+
+        let error = build_archive(&state, &claim).await.unwrap_err();
+
+        assert!(error.to_string().contains(ARCHIVE_INTERRUPTED_BY_SHUTDOWN));
+        assert!(db.blobs.lock().unwrap().is_empty());
+    }
 }
 
 #[cfg(test)]
