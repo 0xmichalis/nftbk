@@ -5,7 +5,7 @@ use std::time::Duration;
 use alloy_primitives::{Address, Bytes, U256};
 use alloy_rpc_client::{ClientBuilder, RpcClient};
 use alloy_sol_types::{SolCall, sol};
-use anyhow::{Error, Result};
+use anyhow::{Error, Result, ensure};
 use serde::{Deserialize, Serialize};
 use tokio::time::sleep;
 use tracing::debug;
@@ -16,6 +16,7 @@ use crate::content::Options;
 use crate::errors::endpoint_host;
 use crate::httpclient::HttpClient;
 use crate::ipfs::IpfsPinningProvider;
+use crate::ipfs::url::is_valid_cid;
 use crate::types::StorageConfig;
 
 pub type EvmProvider = RpcClient;
@@ -41,6 +42,12 @@ pub struct NFTMetadata {
     pub image: Option<String>,
     #[serde(alias = "imageUrl")]
     pub image_url: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_image_hash",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub image_hash: Option<String>,
     pub animation_url: Option<String>,
     pub animation_details: Option<AnimationDetails>,
     pub external_url: Option<String>,
@@ -50,6 +57,16 @@ pub struct NFTMetadata {
     pub media: Option<Media>,
     pub content: Option<Media>,
     pub assets: Option<Assets>,
+}
+
+fn deserialize_image_hash<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(cid) if is_valid_cid(&cid) => Ok(Some(cid)),
+        _ => Ok(None),
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -292,7 +309,28 @@ impl crate::chain::NFTChainProcessor for EvmChainProcessor {
                 },
             );
         }
-        if let Some(image) = &metadata.image {
+        let image_hash_uri = metadata
+            .image_hash
+            .as_deref()
+            .filter(|cid| is_valid_cid(cid))
+            .map(|cid| format!("ipfs://{cid}"));
+        let animation_url = metadata
+            .animation_url
+            .as_deref()
+            .filter(|url| !url.is_empty());
+        let image = metadata.image.as_deref().filter(|url| !url.is_empty());
+        let image_url = metadata.image_url.as_deref().filter(|url| !url.is_empty());
+        let primary_image = image.or(image_url);
+        let alternate_image = image_url.filter(|url| Some(*url) != primary_image);
+
+        let preferred_image = if animation_url.is_none()
+            && primary_image.is_none_or(|uri| niftygateway_media_path(uri).is_some())
+        {
+            image_hash_uri.as_deref().or(primary_image)
+        } else {
+            primary_image
+        };
+        for image in [preferred_image, alternate_image].into_iter().flatten() {
             add_if_not_empty(
                 image,
                 Options {
@@ -301,16 +339,15 @@ impl crate::chain::NFTChainProcessor for EvmChainProcessor {
                 },
             );
         }
-        if let Some(image_url) = &metadata.image_url {
-            add_if_not_empty(
-                image_url,
-                Options {
-                    fallback_filename: Some("image".to_string()),
-                    overriden_filename: None,
-                },
-            );
-        }
-        if let Some(animation_url) = &metadata.animation_url {
+        if let Some(animation_url) = animation_url {
+            // Nifty Gateway uses image_hash for the video on animated tokens.
+            let animation_url = if niftygateway_media_path(animation_url)
+                .is_some_and(|path| path.starts_with("video/upload/"))
+            {
+                image_hash_uri.as_deref().unwrap_or(animation_url)
+            } else {
+                animation_url
+            };
             let mut overriden_filename = None;
             if let Some(details) = &metadata.animation_details {
                 match details {
@@ -398,6 +435,11 @@ impl crate::chain::NFTChainProcessor for EvmChainProcessor {
     }
 }
 
+fn niftygateway_media_path(url: &str) -> Option<&str> {
+    url.strip_prefix("https://media.niftygateway.com/")
+        .or_else(|| url.strip_prefix("https://res.cloudinary.com/nifty-gateway/"))
+}
+
 fn replace_id_pattern(uri: &str, token_id: &U256) -> Option<String> {
     if let Some(idx) = uri.rfind("/0x{id}")
         && idx + 7 == uri.len()
@@ -425,25 +467,31 @@ async fn handle_special_contract_uri(
     token_address: &str,
     token_id: &U256,
 ) -> anyhow::Result<Option<String>> {
+    if crate::chain::id::canonical_chain_id(chain_name) != "eip155:1" {
+        return Ok(None);
+    }
+
     // Handle CryptoPunks on Ethereum mainnet
-    if crate::chain::id::canonical_chain_id(chain_name) == "eip155:1"
-        && token_address.to_lowercase() == "0xb47e3cd837ddf8e4c57f05d70ab865de6e193bbb"
-    {
+    if token_address.eq_ignore_ascii_case("0xb47e3cd837ddf8e4c57f05d70ab865de6e193bbb") {
         return generate_cryptopunks_data_uri(rpc, token_id).await.map(Some);
     }
 
     // Handle Beeple's contract on Ethereum mainnet
-    if crate::chain::id::canonical_chain_id(chain_name) == "eip155:1"
-        && token_address.to_lowercase() == "0xd92e44ac213b9ebda0178e1523cc0ce177b7fa96"
-    {
+    if token_address.eq_ignore_ascii_case("0xd92e44ac213b9ebda0178e1523cc0ce177b7fa96") {
         return Ok(Some(generate_beeple_uri(token_id)));
     }
 
-    // Future special contracts can be added here
-    // Example:
-    // if chain_name == "ethereum" && token_address.to_lowercase() == "0x..." {
-    //     return handle_other_special_contract(rpc, token_id).await.map(Some);
-    // }
+    // Hashmasks exposes metadata at getMask using the decimal token ID.
+    if token_address.eq_ignore_ascii_case("0xc2c747e0f7004f9e8817db2ca4997657a7746928") {
+        const HASHMASKS_SUPPLY: u64 = 16_384;
+        ensure!(
+            token_id < &U256::from(HASHMASKS_SUPPLY),
+            "Hashmasks token ID must be below {HASHMASKS_SUPPLY}"
+        );
+        return Ok(Some(format!(
+            "https://hashmap.azurewebsites.net/getMask/{token_id}"
+        )));
+    }
 
     Ok(None)
 }
@@ -519,6 +567,7 @@ async fn generate_cryptopunks_data_uri_from_contract(
         description: Some("CryptoPunks launched as a fixed set of 10,000 items in mid-2017 and became one of the inspirations for the ERC-721 standard. They have been featured in places like The New York Times, Christie's of London, Art|Basel Miami, and The PBS NewsHour.".to_string()),
         image: None,
         image_url: Some(svg_data_uri),
+        image_hash: None,
         animation_url: None,
         animation_details: None,
         external_url: None,
@@ -582,6 +631,97 @@ mod deserialize_metadata_content_string_tests {
         assert_eq!(attrs.len(), 1);
         assert_eq!(attrs[0].trait_type, "Serial");
         assert_eq!(attrs[0].value, serde_json::json!(1));
+    }
+}
+
+#[cfg(test)]
+mod get_uri_tests {
+    use super::*;
+    use crate::chain::NFTChainProcessor;
+    use wiremock::matchers::{body_partial_json, method};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    const HASHMASKS: &str = "0xC2C747e0F7004f9e8817Db2cA4997657a7746928";
+
+    async fn processor(server: &MockServer) -> EvmChainProcessor {
+        EvmChainProcessor::new(
+            &server.uri(),
+            StorageConfig {
+                output_path: None,
+                prune_redundant: false,
+                ipfs_pinning_configs: vec![],
+            },
+            0,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn resolves_hashmasks_without_rpc_and_rejects_invalid_token_ids() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let processor = processor(&server).await;
+        let mut token = ContractTokenId {
+            address: HASHMASKS.into(),
+            chain_name: "eip155:1".into(),
+            token_id: "0".into(),
+        };
+
+        assert_eq!(
+            processor.get_uri(&token).await.unwrap(),
+            "https://hashmap.azurewebsites.net/getMask/0"
+        );
+        token.chain_name = "ethereum".into();
+        token.token_id = "16383".into();
+        assert_eq!(
+            processor.get_uri(&token).await.unwrap(),
+            "https://hashmap.azurewebsites.net/getMask/16383"
+        );
+        token.token_id = "16384".into();
+        assert_eq!(
+            processor.get_uri(&token).await.unwrap_err().to_string(),
+            "Hashmasks token ID must be below 16384"
+        );
+    }
+
+    #[tokio::test]
+    async fn uses_token_uri_for_other_contracts_and_chains() {
+        let server = MockServer::start().await;
+        let uri = "https://example.com/metadata.json";
+        let encoded = alloy_primitives::hex::encode_prefixed(
+            INFT::tokenURICall::abi_encode_returns(&uri.to_string()),
+        );
+        Mock::given(method("POST"))
+            .and(body_partial_json(serde_json::json!({"method": "eth_call"})))
+            .respond_with(move |request: &Request| {
+                let body: serde_json::Value = request.body_json().unwrap();
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": encoded
+                }))
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+        let processor = processor(&server).await;
+
+        for (chain_name, address) in [
+            ("eip155:137", HASHMASKS),
+            ("eip155:1", "0x0000000000000000000000000000000000000001"),
+        ] {
+            let token = ContractTokenId {
+                address: address.into(),
+                chain_name: chain_name.into(),
+                token_id: "0".into(),
+            };
+            assert_eq!(processor.get_uri(&token).await.unwrap(), uri);
+        }
     }
 }
 
@@ -692,6 +832,11 @@ mod deserialize_knownorigin_metadata_tests {
 #[cfg(test)]
 mod collect_urls_tests {
     use super::*;
+    use crate::chain::NFTChainProcessor;
+
+    const NIFTY_VIDEO_CID: &str = "QmeLaEujDEo4bh7rKCaa5VFRXgNeyG6S7TBpiD7uaAbaEq";
+    const NIFTY_VIDEO_URL: &str = "https://media.niftygateway.com/video/upload/v1675124223/publishers/niftygateway_curated/14389/22639/drone_on-off.mp4";
+    const NIFTY_PREVIEW_URL: &str = "https://media.niftygateway.com/video/upload/v1675124223/publishers/niftygateway_curated/14389/22639/drone_on-off.png";
 
     #[test]
     fn collects_and_deduplicates_urls_and_sets_filenames() {
@@ -700,6 +845,7 @@ mod collect_urls_tests {
             description: None,
             image: Some("ipfs://image-cid".to_string()),
             image_url: Some("ipfs://image-cid".to_string()), // duplicate
+            image_hash: None,
             animation_url: Some("https://example.com/anim.html".to_string()),
             animation_details: Some(AnimationDetails::Object {
                 format: Some("html".to_string()),
@@ -731,6 +877,113 @@ mod collect_urls_tests {
         assert_eq!(
             map.get("https://example.com/anim.html").unwrap().as_deref(),
             Some("index.html")
+        );
+    }
+
+    fn asset_urls(metadata: &NFTMetadata) -> Vec<(String, String)> {
+        EvmChainProcessor::collect_urls(metadata)
+            .into_iter()
+            .map(|(url, options)| (url, options.fallback_filename.unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn uses_the_nifty_gateway_video_cid_and_keeps_the_preview() {
+        for animation in [
+            NIFTY_VIDEO_URL,
+            "https://res.cloudinary.com/nifty-gateway/video/upload/v1603975875/Beeple/BIDEN_WIN_iwkosh.mp4",
+        ] {
+            let metadata: NFTMetadata = serde_json::from_value(serde_json::json!({
+                "image": NIFTY_PREVIEW_URL,
+                "image_hash": NIFTY_VIDEO_CID,
+                "animation_url": animation,
+            }))
+            .unwrap();
+
+            assert_eq!(
+                asset_urls(&metadata),
+                [
+                    (NIFTY_PREVIEW_URL.into(), "image".into()),
+                    (format!("ipfs://{NIFTY_VIDEO_CID}"), "animation".into()),
+                ]
+            );
+            let saved = serde_json::to_value(&metadata).unwrap();
+            assert_eq!(saved["image_hash"], NIFTY_VIDEO_CID);
+            assert_eq!(saved["animation_url"], animation);
+        }
+    }
+
+    #[test]
+    fn uses_a_still_images_cid_with_or_without_a_nifty_gateway_url() {
+        let cid = "bafkreicrxtc2cws6ci7bqgtygx4cvvro3szoq5sn27mhu4wdzjmwlmcesa";
+        for image_url in [
+            None,
+            Some("https://media.niftygateway.com/image/upload/art.png"),
+        ] {
+            let metadata: NFTMetadata = serde_json::from_value(serde_json::json!({
+                "imageUrl": image_url,
+                "image_hash": cid,
+                "animation_url": "",
+            }))
+            .unwrap();
+
+            assert_eq!(
+                asset_urls(&metadata),
+                [(format!("ipfs://{cid}"), "image".into())]
+            );
+        }
+    }
+
+    #[test]
+    fn keeps_original_urls_when_the_hash_is_unusable() {
+        const SENTINEL: &str = "sentinel-not-a-real-key";
+        for hash in [
+            serde_json::Value::Null,
+            serde_json::json!("none"),
+            serde_json::json!([NIFTY_VIDEO_CID]),
+            serde_json::json!(format!("https://example.com/{SENTINEL}")),
+        ] {
+            let metadata: NFTMetadata = serde_json::from_value(serde_json::json!({
+                "image": NIFTY_PREVIEW_URL,
+                "image_hash": hash,
+                "animation_url": NIFTY_VIDEO_URL,
+            }))
+            .unwrap();
+
+            assert_eq!(
+                asset_urls(&metadata),
+                [
+                    (NIFTY_PREVIEW_URL.into(), "image".into()),
+                    (NIFTY_VIDEO_URL.into(), "animation".into()),
+                ]
+            );
+            assert!(
+                serde_json::to_value(&metadata)
+                    .unwrap()
+                    .get("image_hash")
+                    .is_none()
+            );
+            assert!(!format!("{metadata:?}").contains(SENTINEL));
+        }
+    }
+
+    #[test]
+    fn keeps_unrelated_image_and_animation_urls() {
+        let image = "https://example.com/preview.png";
+        let animation = "https://res.cloudinary.com/another-account/video/upload/animation.mp4";
+        let metadata: NFTMetadata = serde_json::from_value(serde_json::json!({
+            "image": image,
+            "image_hash": NIFTY_VIDEO_CID,
+            "animation_url": animation,
+        }))
+        .unwrap();
+
+        assert_eq!(
+            asset_urls(&metadata),
+            [
+                (image.into(), "image".into()),
+                (animation.into(), "animation".into()),
+            ]
         );
     }
 }
