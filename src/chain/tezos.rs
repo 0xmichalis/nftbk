@@ -91,10 +91,9 @@ impl TezosChainProcessor {
     async fn token_uri(
         &self,
         map: &BigMap,
-        token_id: &str,
+        token_id: Int,
         block: Option<&BlockId>,
     ) -> Result<String> {
-        let token_id = Int::from(token_id)?;
         let value = map
             .get_value(&self.rpc, data::int(token_id), block)
             .await
@@ -173,10 +172,10 @@ impl NFTChainProcessor for TezosChainProcessor {
     }
 
     async fn get_uri(&self, token: &Self::ContractTokenId) -> anyhow::Result<String> {
-        let map = self
-            .discover(token.address.as_str().try_into()?, None)
-            .await?;
-        self.token_uri(&map, &token.token_id, None).await
+        let address = token.address.as_str().try_into()?;
+        let token_id = Int::from(token.token_id.as_str())?;
+        let map = self.discover(address, None).await?;
+        self.token_uri(&map, token_id, None).await
     }
 
     fn ipfs_pinning_providers(&self) -> &[Box<dyn IpfsPinningProvider>] {
@@ -224,6 +223,7 @@ impl TezosSnapshot {
         if let Some(slot) = maps.get(address.value()) {
             return Arc::clone(slot);
         }
+        // Each observed token can consume at most one slot, even if discovery fails.
         assert!(
             maps.len() < self.token_count,
             "Tezos contract count exceeds the operation's token count"
@@ -242,6 +242,7 @@ impl NFTChainProcessor for TezosSnapshot {
 
     async fn get_uri(&self, token: &ContractTokenId) -> Result<String> {
         let address = token.address.as_str().try_into()?;
+        let token_id = Int::from(token.token_id.as_str())?;
         let block = self
             .block
             .get_or_try_init(|| async {
@@ -265,9 +266,7 @@ impl NFTChainProcessor for TezosSnapshot {
         let map = slot
             .get_or_try_init(|| self.processor.discover(address, Some(block)))
             .await?;
-        self.processor
-            .token_uri(map, &token.token_id, Some(block))
-            .await
+        self.processor.token_uri(map, token_id, Some(block)).await
     }
 
     async fn fetch_metadata(&self, token_uri: &str) -> Result<NFTMetadata> {
@@ -395,10 +394,20 @@ pub(crate) mod rpc_fixture {
         matchers::{body_json, method, path},
     };
 
+    use super::StorageConfig;
+
     pub(crate) const HEAD_PATH: &str = "/chains/main/blocks/head/hash";
     pub(crate) const BLOCK: &str = "BLsqrZ5VimZ5ZJf4s256PH9JP4GAsKnaLsb8BxTkZJN2ijq77KA";
     pub(crate) const NEXT_BLOCK: &str = "BMSEPKx3ZwUP1yowNc9nu39SxQo4bsuCeybRyokCTDaoZxCw1B3";
     pub(crate) const CONTRACT: &str = "KT1RJ6PbjHpwc3M5rw5s2Nbmefwbuwbdxton";
+
+    pub(super) fn storage() -> StorageConfig {
+        StorageConfig {
+            output_path: None,
+            prune_redundant: false,
+            ipfs_pinning_configs: vec![],
+        }
+    }
 
     pub(crate) fn head(block: &str) -> Mock {
         Mock::given(method("GET"))
@@ -470,6 +479,34 @@ pub(crate) mod rpc_fixture {
 }
 
 #[cfg(test)]
+mod map_slot_tests {
+    use super::rpc_fixture::storage;
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "Tezos contract count exceeds the operation's token count")]
+    fn admits_distinct_contracts_up_to_the_token_count() {
+        // A server operation can contain up to 1,000 NFTs on one chain.
+        const TOKEN_COUNT: u32 = 1_000;
+        let snapshot =
+            TezosSnapshot::new("https://rpc.example", storage(), 0, TOKEN_COUNT as usize).unwrap();
+        let address = |index: u32| {
+            let mut bytes = [0; 20];
+            bytes[..4].copy_from_slice(&index.to_be_bytes());
+            ContractHash::from_bytes(&bytes).unwrap()
+        };
+        let first = snapshot.map_slot(&address(0));
+        for index in 1..TOKEN_COUNT {
+            snapshot.map_slot(&address(index));
+        }
+        assert_eq!(snapshot.maps.lock().unwrap().len(), TOKEN_COUNT as usize);
+        assert!(Arc::ptr_eq(&first, &snapshot.map_slot(&address(0))));
+
+        snapshot.map_slot(&address(TOKEN_COUNT));
+    }
+}
+
+#[cfg(test)]
 mod get_uri_tests {
     use std::time::Duration;
 
@@ -483,20 +520,34 @@ mod get_uri_tests {
     use super::rpc_fixture::*;
     use super::*;
 
-    fn storage() -> StorageConfig {
-        StorageConfig {
-            output_path: None,
-            prune_redundant: false,
-            ipfs_pinning_configs: vec![],
-        }
-    }
-
     fn token(contract: &str, id: usize) -> ContractTokenId {
         ContractTokenId {
             address: contract.into(),
             token_id: id.to_string(),
             chain_name: "tezos:NetXdQprcVkpaWU".into(),
         }
+    }
+
+    #[tokio::test]
+    async fn rejects_malformed_token_ids_before_making_rpc_requests() {
+        let server = MockServer::start().await;
+        let snapshot = TezosSnapshot::new(&server.uri(), storage(), 0, 1).unwrap();
+        let processor = TezosChainProcessor::new(&server.uri(), storage(), 0).unwrap();
+        let mut invalid = token(CONTRACT, 0);
+        invalid.token_id = "12abc".into();
+
+        for result in [
+            snapshot.get_uri(&invalid).await,
+            processor.get_uri(&invalid).await,
+        ] {
+            let error = result.unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<tezos_core::Error>(),
+                Some(tezos_core::Error::InvalidIntegerString)
+            ));
+        }
+        assert!(snapshot.block_reference().is_none());
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
