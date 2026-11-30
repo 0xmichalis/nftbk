@@ -47,8 +47,7 @@ cp .env.postgres.example .env.postgres
 make start-db
 ```
 
-The server applies pending migrations automatically on startup. If
-PostgreSQL is already running, start just the server:
+If PostgreSQL is already running, start just the server:
 
 ```sh
 SQLX_OFFLINE=true make run-server
@@ -65,16 +64,6 @@ SQLX_OFFLINE=true cargo run --bin nftbk-server -- --base-dir ./data
 
 The binary defaults to `/tmp` for storage. Use a persistent base directory
 for backups you intend to keep.
-
-### Manual migrations
-
-Migrations live in `migrations/` and are embedded in the server binary at
-build time. To apply them without starting the server, install the SQLx CLI,
-set `DATABASE_URL` in your shell, and run:
-
-```sh
-sqlx migrate run
-```
 
 ### API reference
 
@@ -104,5 +93,4 @@ method.
 
 Backup error messages omit HTTP(S) and WebSocket endpoint URLs to keep RPC
 credentials private while retaining the underlying capture failure details.
-API responses also redact URLs in migrated error logs. Those stored rows
-are not rewritten; remove credentials from them manually if needed.
+API responses also redact endpoint URLs from stored error messages.
