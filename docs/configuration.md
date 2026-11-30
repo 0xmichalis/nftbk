@@ -15,8 +15,7 @@ RPC URLs can reference environment variables using `${VARIABLE_NAME}`.
 
 Chain keys use case-sensitive [CAIP-2 identifiers][caip2], for example
 `"eip155:1"` or `"tezos:NetXdQprcVkpaWU"`. Quote TOML keys containing a colon.
-Known 1.x configuration aliases are accepted and normalized when loading
-configuration; the 2.0 HTTP API accepts only CAIP-2 identifiers.
+Use the same identifiers in HTTP API requests.
 
 ```toml
 [chains]
@@ -51,8 +50,7 @@ USERNAME=michalis \
     python3 scripts/extract_gallery_tokens.py > config_tokens.toml
 ```
 
-The script emits legacy chain aliases. Known aliases are normalized when the
-CLI loads the file; review the generated selection before running a backup.
+Review the generated token selection before running a backup.
 
 ## JWT authentication
 
@@ -85,13 +83,9 @@ Content can be pinned through multiple providers. Both the
 and the [Pinata API](https://docs.pinata.cloud/api-reference/introduction)
 are supported.
 
-```toml
-# Pin to Filebase (supports the IPFS Pinning Service API)
-[[ipfs_pinning_provider]]
-type = "pinning-service"
-base_url = "https://api.filebase.io/v1/ipfs"
-bearer_token_env = "FILEBASE_TOKEN"
+For Filebase settings, see [example_config.toml](../example_config.toml).
 
+```toml
 # Pin to Pinata
 [[ipfs_pinning_provider]]
 type = "pinata"

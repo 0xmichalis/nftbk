@@ -2,11 +2,10 @@
 
 [Back to README](../README.md)
 
-On startup, the server applies the [PostgreSQL migrations](../migrations).
-The diagrams show primary keys (`PK`), foreign keys (`FK`), single-column
-unique keys (`UK`), and selected fields. A solid line means the reference
-contributes to the child table's primary key. An open circle means the
-relationship is optional at that end.
+Column labels use `PK` for primary keys, `FK` for foreign keys, and `UK` for
+single-column unique keys. A solid line means the reference contributes to
+the child table's primary key. An open circle means the relationship is
+optional at that end.
 
 ## Captures and archives
 
@@ -32,7 +31,6 @@ erDiagram
         text state
         jsonb specification
         text manifest_sha256
-        text legacy_task_id UK
     }
     backup_items {
         uuid id PK
@@ -225,51 +223,3 @@ A payment uses one quote and applies to exactly one backup, archive, or
 pin set. Each such resource can have at most one payment. An idempotency
 record maps a request to a resource by owner, endpoint, and key. The server
 stores its archive download-signing key in `service_keys`.
-
-## Legacy 1.x tables
-
-```mermaid
-erDiagram
-    backup_tasks ||--o| archive_requests : "has an archive request"
-    backup_tasks ||--o| pin_requests : "has a pin request"
-    backup_tasks ||..o{ tokens : contains
-    pin_requests ||..o{ pins : contains
-    tokens |o..o{ pins : "is associated with"
-
-    backup_tasks {
-        varchar task_id PK
-        varchar requestor
-        integer nft_count
-        varchar storage_mode
-    }
-    archive_requests {
-        varchar task_id PK, FK
-        varchar archive_format
-        timestamptz expires_at
-        varchar status
-    }
-    pin_requests {
-        varchar task_id PK, FK
-        varchar status
-    }
-    tokens {
-        bigserial id PK
-        varchar task_id FK
-        text chain
-        text contract_address
-        text token_id
-    }
-    pins {
-        bigserial id PK
-        varchar task_id FK
-        bigint token_id FK
-        varchar cid
-        varchar request_id
-        varchar pin_status
-    }
-```
-
-The v2 migration preserves these tables and backfills v2 records.
-`backups.legacy_task_id` records the original task identifier. The legacy
-foreign keys use `ON DELETE CASCADE`. See the
-[v2 migration](../migrations/002_api_v2.sql).
