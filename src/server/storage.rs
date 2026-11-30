@@ -1,4 +1,5 @@
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, atomic::AtomicBool};
 
 use anyhow::{Context, Result, ensure};
 use base64::Engine;
@@ -11,9 +12,10 @@ use tokio::fs;
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
+use crate::server::archive::zip_backup;
 use crate::server::database::r#trait::{Blob, Database};
 use crate::server::hashing::compute_file_sha256;
-use crate::server::model::Claim;
+use crate::server::model::{ArchiveFormat, Claim};
 
 #[derive(Clone)]
 pub struct BlobStore {
@@ -91,6 +93,40 @@ impl BlobStore {
     }
     pub async fn import(&self, db: &dyn Database, claim: &Claim, path: &Path) -> Result<Blob> {
         let sha256 = compute_file_sha256(path).await?;
+        self.import_hashed(db, claim, path, sha256).await
+    }
+    pub(super) async fn build_and_import_archive(
+        &self,
+        db: &dyn Database,
+        claim: &Claim,
+        contents: PathBuf,
+        format: ArchiveFormat,
+        shutdown: Arc<AtomicBool>,
+    ) -> Result<Blob> {
+        let path = self
+            .staging_path(claim)?
+            .join(format!("archive.{}", format.as_str()));
+        let output = path.clone();
+        // Trust the checksum only for the completed archive in this lease's staging directory.
+        let sha256 = tokio::task::spawn_blocking(move || {
+            zip_backup(
+                &contents,
+                &output,
+                format.as_str().to_string(),
+                Some(shutdown),
+            )
+        })
+        .await?
+        .map_err(anyhow::Error::msg)?;
+        self.import_hashed(db, claim, &path, sha256).await
+    }
+    async fn import_hashed(
+        &self,
+        db: &dyn Database,
+        claim: &Claim,
+        path: &Path,
+        sha256: String,
+    ) -> Result<Blob> {
         let blob = Blob {
             storage_key: format!("blobs/{sha256}"),
             sha256,
@@ -110,11 +146,14 @@ impl BlobStore {
             .await?;
         Ok(blob)
     }
-    pub async fn stage(&self, claim: &Claim) -> Result<PathBuf> {
-        let path = self.path(&format!(
+    fn staging_path(&self, claim: &Claim) -> Result<PathBuf> {
+        self.path(&format!(
             "staging/{}/{}",
             claim.operation.id, claim.lease_token
-        ))?;
+        ))
+    }
+    pub async fn stage(&self, claim: &Claim) -> Result<PathBuf> {
+        let path = self.staging_path(claim)?;
         fs::create_dir_all(&path).await?;
         Ok(path)
     }
@@ -200,6 +239,45 @@ pub fn verify_download(key: &[u8; 32], token: &str, archive_id: &str) -> Result<
         "Expired or mismatched download grant"
     );
     Ok(grant)
+}
+
+#[cfg(test)]
+mod import_tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::server::database::mock::MockDatabase;
+
+    #[tokio::test]
+    async fn hashes_an_ordinary_file_and_copies_it_to_its_content_address() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = BlobStore::new(directory.path());
+        let db = MockDatabase::default();
+        let now = Utc::now();
+        let claim: Claim = serde_json::from_value(json!({
+            "operation": {
+                "id": "op", "kind": "capture", "target_id": "snapshot", "state": "running",
+                "attempts": 1, "created_at": now, "updated_at": now,
+            },
+            "owner_id": "owner", "lease_token": "lease", "plan": [],
+        }))
+        .unwrap();
+        let path = directory.path().join("asset");
+        let bytes = b"ordinary asset bytes";
+        fs::write(&path, bytes).await.unwrap();
+
+        let blob = store.import(&db, &claim, &path).await.unwrap();
+
+        let expected = format!("{:x}", Sha256::digest(bytes));
+        assert_eq!(blob.sha256, expected);
+        assert_eq!(blob.storage_key, format!("blobs/{expected}"));
+        assert_eq!(blob.size_bytes, bytes.len() as u64);
+        assert_eq!(store.read(&expected).await.unwrap(), bytes);
+        assert_eq!(fs::read(path).await.unwrap(), bytes);
+        let registered = db.blobs.lock().unwrap();
+        assert_eq!(registered.len(), 1);
+        assert_eq!(registered[0].sha256, expected);
+    }
 }
 
 #[cfg(test)]
