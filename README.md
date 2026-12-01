@@ -28,7 +28,7 @@ Edit the RPC URLs, credentials, and token selections for your collection.
 Remove unused RPC entries and optional JWT, x402, and pinning sections until
 you configure them. When removing `[x402]`, remove its subtables too.
 See the [configuration guide](docs/configuration.md) for chain identifiers,
-authentication, payments, pinning, and importing a Gallery collection.
+authentication, payments, and pinning.
 
 ### Create a local backup
 
@@ -58,8 +58,8 @@ For CLI options, an existing database, and download behavior, see the
 
 ## Documentation
 
-- [Configuration](docs/configuration.md): RPCs, token selection, Gallery
-  import, JWT authentication, IPFS pinning, and x402 payments.
+- [Configuration](docs/configuration.md): RPCs, token selection, JWT
+  authentication, IPFS pinning, and x402 payments.
 - [Running nftbk](docs/running.md): CLI and server usage, PostgreSQL,
   storage, and content download limits.
 - [Architecture](docs/architecture.md) covers local and server backup paths.
