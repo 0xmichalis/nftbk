@@ -7,7 +7,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use subtle::ConstantTimeEq;
-use tracing::{Instrument, debug, field, info_span};
+use tracing::{Instrument, debug, error_span, field};
 use utoipa::OpenApi;
 use utoipa_swagger_ui::SwaggerUi;
 
@@ -121,7 +121,8 @@ async fn trace_request(request: Request, next: Next) -> Response {
         | "TRACE") => method,
         _ => "OTHER",
     };
-    let span = info_span!("http_request", %route, %method, status = field::Empty);
+    // An error-level span keeps its context on every log level.
+    let span = error_span!("http_request", %route, %method, status = field::Empty);
 
     let response_span = span.clone();
     async move {

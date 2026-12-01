@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use futures_util::FutureExt;
 use serde_json::json;
 use tokio::task::JoinHandle;
-use tracing::{Instrument, error, info_span, warn};
+use tracing::{Instrument, error, error_span, warn};
 
 use crate::ipfs::PinRequest;
 use crate::server::AppState;
@@ -28,7 +28,8 @@ pub fn spawn_workers(parallelism: usize, state: AppState) -> Vec<JoinHandle<()>>
                     }
                 }
             };
-            tokio::spawn(worker.instrument(info_span!(
+            // Error-level spans keep their context on every log level.
+            tokio::spawn(worker.instrument(error_span!(
                 "worker",
                 component = "worker",
                 worker_index
@@ -37,7 +38,7 @@ pub fn spawn_workers(parallelism: usize, state: AppState) -> Vec<JoinHandle<()>>
         .collect()
 }
 
-#[tracing::instrument(name = "worker_operation", skip_all, fields(
+#[tracing::instrument(name = "worker_operation", level = "error", skip_all, fields(
     operation_id = %claim.operation.id,
     operation_kind = %claim.operation.kind,
     attempt = claim.operation.attempts,
@@ -402,10 +403,15 @@ pub fn spawn_maintenance(state: AppState) -> JoinHandle<()> {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
     };
-    tokio::spawn(maintenance.instrument(info_span!("maintenance", component = "maintenance")))
+    tokio::spawn(maintenance.instrument(error_span!("maintenance", component = "maintenance")))
 }
 
-#[tracing::instrument(name = "pruner", skip_all, fields(maintenance_phase = "pruner"))]
+#[tracing::instrument(
+    name = "pruner",
+    level = "error",
+    skip_all,
+    fields(maintenance_phase = "pruner")
+)]
 async fn prune(state: &AppState, last_staging_cleanup: &mut tokio::time::Instant) {
     if last_staging_cleanup.elapsed() >= std::time::Duration::from_secs(60) {
         if let Err(error) = state.storage.cleanup_staging(state.db.as_ref()).await {
@@ -442,7 +448,7 @@ mod run_tests {
         let log = directory.path().join("worker.log");
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
-            .with_max_level(tracing::Level::INFO)
+            .with_max_level(tracing::Level::WARN)
             .with_writer(File::create(&log).unwrap())
             .finish();
         let db = MockDatabase {

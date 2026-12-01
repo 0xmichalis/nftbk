@@ -4,7 +4,7 @@ use base64::Engine;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder, Row, postgres::PgPoolOptions};
-use tracing::{Instrument, debug, info_span};
+use tracing::{Instrument, debug, error_span};
 use uuid::Uuid;
 
 use crate::server::model::*;
@@ -1035,7 +1035,7 @@ impl Database for Db {
                 }
                 Ok::<_, sqlx::Error>(())
             }
-            .instrument(info_span!("pin_monitor", maintenance_phase = "pin_monitor"))
+            .instrument(error_span!("pin_monitor", maintenance_phase = "pin_monitor"))
             .await?;
         }
         tx.commit().await?;
