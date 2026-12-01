@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use futures_util::FutureExt;
 use serde_json::json;
 use tokio::task::JoinHandle;
-use tracing::{error, warn};
+use tracing::{Instrument, error, error_span, warn};
 
 use crate::ipfs::PinRequest;
 use crate::server::AppState;
@@ -14,9 +14,9 @@ use crate::server::snapshot::{build_archive, capture, failure, quote};
 
 pub fn spawn_workers(parallelism: usize, state: AppState) -> Vec<JoinHandle<()>> {
     (0..parallelism.max(1))
-        .map(|_| {
+        .map(|worker_index| {
             let state = state.clone();
-            tokio::spawn(async move {
+            let worker = async move {
                 while !state.shutdown_flag.load(Ordering::SeqCst) {
                     match state.db.claim().await {
                         Ok(Some(claim)) => run(state.clone(), claim).await,
@@ -27,11 +27,22 @@ pub fn spawn_workers(parallelism: usize, state: AppState) -> Vec<JoinHandle<()>>
                         }
                     }
                 }
-            })
+            };
+            // Error-level spans keep their context on every log level.
+            tokio::spawn(worker.instrument(error_span!(
+                "worker",
+                component = "worker",
+                worker_index
+            )))
         })
         .collect()
 }
 
+#[tracing::instrument(name = "worker_operation", level = "error", skip_all, fields(
+    operation_id = %claim.operation.id,
+    operation_kind = %claim.operation.kind,
+    attempt = claim.operation.attempts,
+))]
 async fn run(state: AppState, claim: Claim) {
     let heartbeat = async {
         loop {
@@ -55,7 +66,7 @@ async fn run(state: AppState, claim: Claim) {
         Some(Ok(Ok(()))) | None => {}
         Some(Ok(Err(error))) => {
             let message = crate::errors::redact_urls(&error.to_string());
-            warn!(operation_id=%claim.operation.id,error=%message,"Operation failed");
+            warn!(error=%message,"Operation failed");
             let _ = state
                 .db
                 .progress(
@@ -381,30 +392,91 @@ async fn delete_backup(state: &AppState, claim: &Claim) -> Result<()> {
 }
 
 pub fn spawn_maintenance(state: AppState) -> JoinHandle<()> {
-    tokio::spawn(async move {
+    let maintenance = async move {
         let mut last_staging_cleanup =
             tokio::time::Instant::now() - std::time::Duration::from_secs(60);
         while !state.shutdown_flag.load(Ordering::SeqCst) {
             if let Err(error) = state.db.maintenance().await {
                 error!(%error,"Operation recovery failed");
             }
-            if last_staging_cleanup.elapsed() >= std::time::Duration::from_secs(60) {
-                if let Err(error) = state.storage.cleanup_staging(state.db.as_ref()).await {
-                    error!(%error,"Staging cleanup remains pending");
-                }
-                last_staging_cleanup = tokio::time::Instant::now();
-            }
-            match state.db.garbage(None).await {
-                Ok(blobs) => {
-                    for blob in blobs {
-                        if let Err(error) = state.storage.collect(state.db.as_ref(), &blob).await {
-                            error!(%error,"Blob cleanup remains pending");
-                        }
-                    }
-                }
-                Err(error) => error!(%error,"Could not schedule blob cleanup"),
-            }
+            prune(&state, &mut last_staging_cleanup).await;
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
-    })
+    };
+    tokio::spawn(maintenance.instrument(error_span!("maintenance", component = "maintenance")))
+}
+
+#[tracing::instrument(
+    name = "pruner",
+    level = "error",
+    skip_all,
+    fields(maintenance_phase = "pruner")
+)]
+async fn prune(state: &AppState, last_staging_cleanup: &mut tokio::time::Instant) {
+    if last_staging_cleanup.elapsed() >= std::time::Duration::from_secs(60) {
+        if let Err(error) = state.storage.cleanup_staging(state.db.as_ref()).await {
+            error!(%error,"Staging cleanup remains pending");
+        }
+        *last_staging_cleanup = tokio::time::Instant::now();
+    }
+    match state.db.garbage(None).await {
+        Ok(blobs) => {
+            for blob in blobs {
+                if let Err(error) = state.storage.collect(state.db.as_ref(), &blob).await {
+                    error!(%error,"Blob cleanup remains pending");
+                }
+            }
+        }
+        Err(error) => error!(%error,"Could not schedule blob cleanup"),
+    }
+}
+
+#[cfg(test)]
+mod run_tests {
+    use std::fs::File;
+    use std::sync::{Arc, Mutex};
+
+    use chrono::Utc;
+    use tracing::instrument::WithSubscriber;
+
+    use super::*;
+    use crate::server::database::mock::{MockDatabase, state};
+
+    #[tokio::test]
+    async fn logs_failures_with_operation_context() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = directory.path().join("worker.log");
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(File::create(&log).unwrap())
+            .finish();
+        let db = MockDatabase {
+            operation_context: Mutex::new(Some(json!({}))),
+            ..Default::default()
+        };
+        let claim: Claim = serde_json::from_value(json!({
+            "operation": {
+                "id": "operation-1", "kind": "unsupported", "target_id": "target",
+                "state": "running", "attempts": 3, "created_at": Utc::now(),
+                "updated_at": Utc::now(), "error": null},
+            "owner_id": "owner", "lease_token": "lease", "specification": null,
+            "plan": []
+        }))
+        .unwrap();
+
+        run(state(Arc::new(db), directory.path()), claim)
+            .with_subscriber(subscriber)
+            .await;
+
+        let output = std::fs::read_to_string(log).unwrap();
+        let failure = output
+            .lines()
+            .find(|line| line.contains("Operation failed"))
+            .unwrap_or_else(|| panic!("{output}"));
+        assert!(failure.contains("Unknown operation kind"), "{output}");
+        assert_eq!(failure.matches("operation_id=operation-1").count(), 1);
+        assert!(failure.contains("operation_kind=unsupported"), "{output}");
+        assert!(failure.contains("attempt=3"), "{output}");
+    }
 }
