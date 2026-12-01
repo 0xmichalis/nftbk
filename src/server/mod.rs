@@ -26,6 +26,7 @@ pub use crate::model;
 pub mod router;
 pub mod snapshot;
 pub mod storage;
+mod websocket;
 pub mod workers;
 pub mod x402;
 
@@ -60,6 +61,7 @@ pub struct ServerConfig {
     pub jwt_credentials: Vec<JwtCredential>,
     pub x402_config: Option<X402Config>,
     pub ipfs_pinning_configs: Vec<IpfsPinningConfig>,
+    pub websocket_origins: Vec<String>,
     pub max_content_request_retries: u32,
 }
 
@@ -156,12 +158,12 @@ pub async fn run_server(config: ServerConfig) -> anyhow::Result<()> {
         unsafe_skip_checksum_check: config.unsafe_skip_checksum_check,
         pricing_version,
     };
+    let app = router::build_router_with_websocket_origins(state.clone(), config.websocket_origins)?;
     let workers = workers::spawn_workers(config.backup_parallelism, state.clone());
     let maintenance = workers::spawn_maintenance(state.clone());
     let listener = tokio::net::TcpListener::bind(&config.listen_address).await?;
     info!(address=%config.listen_address,version=env!("CARGO_PKG_VERSION"),"Serving nftbk API v2");
     let shutdown = state.shutdown_flag.clone();
-    let app = router::build_router(state);
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let mut sigterm =

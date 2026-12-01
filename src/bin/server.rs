@@ -50,6 +50,10 @@ struct Args {
     #[arg(long, default_value_t = 10000)]
     backup_queue_size: usize,
 
+    /// Exact HTTP(S) origins allowed to subscribe to backup WebSockets
+    #[arg(long, env = "NFTBK_WEBSOCKET_ORIGINS", value_delimiter = ',')]
+    websocket_origin: Vec<String>,
+
     /// Disable colored log output. NO_COLOR and FORCE_COLOR environment variables take precedence.
     #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
     no_color: bool,
@@ -121,6 +125,7 @@ async fn run() {
         jwt_credentials,
         x402_config,
         ipfs_pinning_configs,
+        websocket_origins: args.websocket_origin,
         max_content_request_retries: args.max_content_request_retries,
     };
 

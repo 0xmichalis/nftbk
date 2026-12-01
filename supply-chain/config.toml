@@ -1503,6 +1503,11 @@ criteria = "safe-to-run"
 version = "0.26.2"
 criteria = "safe-to-deploy"
 
+[[exemptions.tokio-tungstenite]]
+version = "0.28.0"
+criteria = "safe-to-deploy"
+notes = "Axum WebSocket support requires 0.28; Alloy still requires 0.26. Pending independent supply-chain audit."
+
 [[exemptions.tokio-util]]
 version = "0.7.18"
 criteria = "safe-to-deploy"
@@ -1566,6 +1571,11 @@ criteria = "safe-to-deploy"
 [[exemptions.tungstenite]]
 version = "0.26.2"
 criteria = "safe-to-deploy"
+
+[[exemptions.tungstenite]]
+version = "0.28.0"
+criteria = "safe-to-deploy"
+notes = "Axum WebSocket support requires 0.28; Alloy still requires 0.26. Pending independent supply-chain audit."
 
 [[exemptions.typed-path]]
 version = "0.12.3"

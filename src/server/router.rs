@@ -1,11 +1,12 @@
+use std::sync::Arc;
 use std::time::Instant;
 
-use axum::Router;
-use axum::extract::{MatchedPath, Request, State};
+use axum::extract::{DefaultBodyLimit, MatchedPath, Request, State};
 use axum::http::{HeaderMap, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::{Extension, Router};
 use subtle::ConstantTimeEq;
 use tracing::{Instrument, debug, error_span, field};
 use utoipa::OpenApi;
@@ -16,14 +17,18 @@ use crate::server::api::ApiProblem;
 use crate::server::auth::jwt::verify_jwt;
 use crate::server::handlers::*;
 use crate::server::model::*;
+use crate::server::websocket::{
+    __path_backup_events, __path_issue_ticket, Access, TicketRequest, TicketResponse,
+    backup_events, issue_ticket,
+};
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(create_backup,list_backups,get_backup,delete_backup,list_items,get_item,manifest,
+    paths(create_backup,list_backups,get_backup,issue_ticket,backup_events,delete_backup,list_items,get_item,manifest,
         create_archive,list_archives,get_archive,delete_archive,download_link,content,
         create_pin_set,list_pin_sets,get_pin_set,delete_pin_set,list_pins,get_pin,
         create_quote,list_quotes,get_quote,list_operations,get_operation,attempts,get_attempt,retry),
-    components(schemas(Nft,Specification,CreateBackup,CreateArchive,CreatePinSet,QuoteRequest,QuoteOutput,OutputRequest,Backup,Archive,PinSet,Pin,Item,Asset,Manifest,Quote,Operation,Attempt,Failure,ApiProblem)),
+    components(schemas(Nft,Specification,CreateBackup,CreateArchive,CreatePinSet,QuoteRequest,QuoteOutput,OutputRequest,Backup,Archive,PinSet,Pin,Item,Asset,Manifest,Quote,Operation,Attempt,Failure,ApiProblem,TicketRequest,TicketResponse)),
     tags(
         (name = "Backups", description = "NFT snapshots, their items and sealed manifests."),
         (name = "Archives", description = "Archive creation, retention and downloads."),
@@ -140,9 +145,18 @@ async fn trace_request(request: Request, next: Next) -> Response {
 }
 
 pub fn build_router(state: AppState) -> Router {
+    build_router_with_websocket_origins(state, Vec::new())
+        .expect("Default WebSocket configuration is valid")
+}
+
+fn router_with_websocket_access(state: AppState, websocket_access: Access) -> Router {
     let protected = Router::new()
         .route("/v2/backups", get(list_backups).post(create_backup))
         .route("/v2/backups/{id}", get(get_backup).delete(delete_backup))
+        .route(
+            "/v2/backups/{id}/events/ticket",
+            post(issue_ticket).layer(DefaultBodyLimit::max(1024)),
+        )
         .route("/v2/backups/{id}/items", get(list_items))
         .route("/v2/backups/{id}/items/{item_id}", get(get_item))
         .route("/v2/backups/{id}/manifest", get(manifest))
@@ -162,11 +176,28 @@ pub fn build_router(state: AppState) -> Router {
         .layer(middleware::from_fn_with_state(state.clone(), auth));
     protected
         .route("/v2/archives/{id}/content", get(content))
+        .route("/v2/backups/{id}/events", get(backup_events))
+        .layer(Extension(Arc::new(websocket_access)))
         .merge(SwaggerUi::new("/v2/swagger-ui").url("/v2/openapi.json", ApiDoc::openapi()))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(middleware::from_fn(trace_request))
         .with_state(state)
+}
+
+pub fn build_router_with_websocket_origins(
+    state: AppState,
+    origins: Vec<String>,
+) -> anyhow::Result<Router> {
+    let auth_enabled = state
+        .auth_token
+        .as_ref()
+        .is_some_and(|token| !token.is_empty())
+        || !state.jwt_credentials.is_empty();
+    Ok(router_with_websocket_access(
+        state,
+        Access::new(origins, auth_enabled)?,
+    ))
 }
 
 #[cfg(test)]

@@ -165,6 +165,39 @@ impl Database for Db {
         document(&mut *self.pool.acquire().await?, resource, owner, id).await
     }
 
+    async fn backup_status(&self, owner: &str, id: &str) -> Result<Option<Value>> {
+        // A status check should not build the REST views' full output documents
+        // and per-pin coverage counts. Read only what can change the snapshot.
+        Ok(sqlx::query_scalar(
+            "SELECT jsonb_build_object(
+                'state', b.state,
+                'nft_count', items.total,
+                'captured_count', items.captured,
+                'failed_count', items.failed,
+                'archives', COALESCE((
+                    SELECT jsonb_agg(jsonb_build_object('id', a.id, 'state', a.state) ORDER BY a.id)
+                    FROM archives a WHERE a.owner_id=b.owner_id AND a.backup_id=b.id
+                ), '[]'::jsonb),
+                'pin_sets', COALESCE((
+                    SELECT jsonb_agg(jsonb_build_object('id', p.id, 'state', p.state) ORDER BY p.id)
+                    FROM pin_sets p WHERE p.owner_id=b.owner_id AND p.backup_id=b.id
+                ), '[]'::jsonb)
+             )
+             FROM backups b
+             CROSS JOIN LATERAL (
+                SELECT count(*) AS total,
+                       count(*) FILTER (WHERE i.state='ready') AS captured,
+                       count(*) FILTER (WHERE i.state IN ('failed','partial')) AS failed
+                FROM backup_items i WHERE i.backup_id=b.id
+             ) items
+             WHERE b.owner_id=$1::text::uuid AND b.id=$2::text::uuid",
+        )
+        .bind(owner)
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
     async fn list(
         &self,
         resource: Resource,
