@@ -1,11 +1,12 @@
+use std::sync::Arc;
 use std::time::Instant;
 
-use axum::Router;
-use axum::extract::{MatchedPath, Request, State};
+use axum::extract::{DefaultBodyLimit, MatchedPath, Request, State};
 use axum::http::{HeaderMap, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::{Extension, Router};
 use subtle::ConstantTimeEq;
 use tracing::{Instrument, debug, error_span, field};
 use utoipa::OpenApi;
@@ -149,11 +150,6 @@ pub fn build_router(state: AppState) -> Router {
 }
 
 fn router_with_websocket_access(state: AppState, websocket_access: Access) -> Router {
-    use std::sync::Arc;
-
-    use axum::Extension;
-    use axum::extract::DefaultBodyLimit;
-
     let protected = Router::new()
         .route("/v2/backups", get(list_backups).post(create_backup))
         .route("/v2/backups/{id}", get(get_backup).delete(delete_backup))

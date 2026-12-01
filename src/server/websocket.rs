@@ -427,6 +427,28 @@ mod verify_ticket_tests {
         let modified = URL_SAFE_NO_PAD.encode(bytes);
         assert!(verify_ticket(&key, &modified, backup, origin, 129).is_none());
     }
+
+    #[test]
+    fn rejects_a_correctly_signed_ticket_longer_than_the_limit() {
+        let key = [7u8; 32];
+        let sign = |origin: &str| {
+            sign_ticket(
+                &key,
+                &Ticket {
+                    owner_id: String::new(),
+                    backup_id: String::new(),
+                    origin: origin.into(),
+                    expires_at: 130,
+                },
+            )
+            .unwrap()
+        };
+        let longest = "a".repeat(677);
+        assert_eq!(sign(&longest).len(), 1024);
+        assert!(verify_ticket(&key, &sign(&longest), "", &longest, 129).is_some());
+        let longer = "a".repeat(678);
+        assert!(verify_ticket(&key, &sign(&longer), "", &longer, 129).is_none());
+    }
 }
 
 #[cfg(test)]
@@ -466,5 +488,327 @@ mod new_tests {
         assert!(configured.check_origin("https://app.example").is_ok());
         assert!(configured.check_origin("https://app.example.bad").is_err());
         assert!(configured.check_origin("http://localhost:3000").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod is_exact_origin_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_the_longest_origin_and_rejects_the_next_length() {
+        let longest = format!("https://{}.example", "a".repeat(240));
+        assert_eq!(longest.len(), 256);
+        assert!(is_exact_origin(&longest));
+        assert!(!is_exact_origin(&format!(
+            "https://{}.example",
+            "a".repeat(241)
+        )));
+        for loopback in ["http://localhost:3000", "http://127.0.0.1", "http://[::1]"] {
+            assert!(is_exact_origin(loopback), "{loopback}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod offered_ticket_tests {
+    use super::*;
+
+    fn offer(values: &[&str]) -> Option<String> {
+        let mut headers = HeaderMap::new();
+        for value in values {
+            headers.append(header::SEC_WEBSOCKET_PROTOCOL, value.parse().unwrap());
+        }
+        offered_ticket(&headers).ok().map(str::to_owned)
+    }
+
+    #[test]
+    fn requires_the_public_protocol_and_exactly_one_ticket_in_one_header() {
+        assert_eq!(
+            offer(&["nftbk.backup-status.v1, ticket.abc"]).as_deref(),
+            Some("abc")
+        );
+        assert_eq!(
+            offer(&["ticket.abc,nftbk.backup-status.v1"]).as_deref(),
+            Some("abc")
+        );
+        for rejected in [
+            &[][..],
+            &["nftbk.backup-status.v1"],
+            &["ticket.abc"],
+            &["nftbk.backup-status.v2, ticket.abc"],
+            &["nftbk.backup-status.v1, ticket.abc, ticket.def"],
+            &["nftbk.backup-status.v1", "ticket.abc"],
+        ] {
+            assert_eq!(offer(rejected), None, "{rejected:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod backup_events_tests {
+    use std::net::SocketAddr;
+
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::{Value, json};
+    use tokio_tungstenite::tungstenite::Error as WsError;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::protocol::Message as ClientMessage;
+
+    use super::*;
+    use crate::server::database::mock::{MockDatabase, OWNER, state};
+    use crate::server::router::build_router_with_websocket_origins;
+
+    pub(super) const ORIGIN: &str = "https://app.example";
+    pub(super) const BACKUP: &str = "22222222-2222-4222-8222-222222222222";
+    pub(super) const KEY: [u8; 32] = [7u8; 32];
+
+    pub(super) async fn serve(document: Option<Value>, origins: &[&str]) -> SocketAddr {
+        let directory = tempfile::tempdir().unwrap();
+        let mut state = state(
+            Arc::new(MockDatabase {
+                document,
+                ..Default::default()
+            }),
+            directory.path(),
+        );
+        state.auth_token = Some("secret".into());
+        let app = build_router_with_websocket_origins(
+            state,
+            origins.iter().map(|origin| origin.to_string()).collect(),
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        address
+    }
+
+    pub(super) fn queued() -> Option<Value> {
+        Some(json!({"state":"queued","nft_count":2,"captured_count":1,"failed_count":0}))
+    }
+
+    fn ticket(backup_id: &str, origin: &str, expires_in: i64) -> String {
+        sign_ticket(
+            &KEY,
+            &Ticket {
+                backup_id: backup_id.into(),
+                owner_id: OWNER.into(),
+                origin: origin.into(),
+                expires_at: chrono::Utc::now().timestamp() + expires_in,
+            },
+        )
+        .unwrap()
+    }
+
+    async fn upgrade(
+        address: SocketAddr,
+        origin: Option<&str>,
+        protocols: &str,
+    ) -> Result<
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        StatusCode,
+    > {
+        let mut request = format!("ws://{address}/v2/backups/{BACKUP}/events")
+            .into_client_request()
+            .unwrap();
+        let headers = request.headers_mut();
+        if let Some(origin) = origin {
+            headers.insert(header::ORIGIN, origin.parse().unwrap());
+        }
+        headers.insert(header::SEC_WEBSOCKET_PROTOCOL, protocols.parse().unwrap());
+        match tokio_tungstenite::connect_async(request).await {
+            Ok((socket, response)) => {
+                assert_eq!(response.headers()[header::SEC_WEBSOCKET_PROTOCOL], PROTOCOL);
+                Ok(socket)
+            }
+            Err(WsError::Http(response)) => Err(response.status()),
+            Err(error) => panic!("Unexpected handshake failure: {error}"),
+        }
+    }
+
+    fn offer(ticket: &str) -> String {
+        format!("{PROTOCOL}, {TICKET_PREFIX}{ticket}")
+    }
+
+    #[tokio::test]
+    async fn rejects_the_upgrade_before_opening_a_socket() {
+        let enabled = serve(queued(), &[ORIGIN, "https://other.example"]).await;
+        let valid = offer(&ticket(BACKUP, ORIGIN, TICKET_SECONDS));
+        for (address, origin, protocols, status) in [
+            (enabled, None, valid.clone(), 403),
+            (enabled, Some("https://evil.example"), valid.clone(), 403),
+            (enabled, Some("https://other.example"), valid.clone(), 401),
+            (enabled, Some(ORIGIN), PROTOCOL.to_string(), 401),
+            (enabled, Some(ORIGIN), offer("AAAA"), 401),
+            (
+                enabled,
+                Some(ORIGIN),
+                offer(&ticket(BACKUP, ORIGIN, 0)),
+                401,
+            ),
+            (
+                enabled,
+                Some(ORIGIN),
+                offer(&ticket(OWNER, ORIGIN, TICKET_SECONDS)),
+                401,
+            ),
+            (serve(queued(), &[]).await, Some(ORIGIN), valid.clone(), 404),
+            (
+                serve(None, &[ORIGIN]).await,
+                Some(ORIGIN),
+                valid.clone(),
+                404,
+            ),
+        ] {
+            let status = StatusCode::from_u16(status).unwrap();
+            assert_eq!(
+                upgrade(address, origin, &protocols).await.err(),
+                Some(status),
+                "{origin:?} {protocols}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sends_the_snapshot_without_output_details_and_closes_on_client_data() {
+        let address = serve(
+            Some(json!({
+                "state":"ready","nft_count":2,"captured_count":1,"failed_count":1,
+                "archives":[{"id":"a","state":"running","sha256":"secret"}],
+                "pin_sets":[]
+            })),
+            &[ORIGIN],
+        )
+        .await;
+        let protocols = offer(&ticket(BACKUP, ORIGIN, TICKET_SECONDS));
+        let mut socket = upgrade(address, Some(ORIGIN), &protocols).await.unwrap();
+        let frame = socket.next().await.unwrap().unwrap();
+        let mut snapshot: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        let revision = snapshot
+            .as_object_mut()
+            .unwrap()
+            .remove("outputs_revision")
+            .unwrap();
+        assert_eq!(revision.as_str().unwrap().len(), 64);
+        assert_eq!(
+            snapshot,
+            json!({
+                "type":"backup.status","backup_id":BACKUP,"state":"ready",
+                "nft_count":2,"captured_count":1,"failed_count":1
+            })
+        );
+
+        socket.send(ClientMessage::text("subscribe")).await.unwrap();
+        let ClientMessage::Close(Some(close)) = socket.next().await.unwrap().unwrap() else {
+            panic!("Expected a close frame")
+        };
+        assert_eq!(u16::from(close.code), close_code::POLICY);
+    }
+
+    #[tokio::test]
+    async fn admits_connections_up_to_the_limit_and_frees_capacity_on_close() {
+        let address = serve(queued(), &[ORIGIN]).await;
+        let protocols = offer(&ticket(BACKUP, ORIGIN, TICKET_SECONDS));
+        let mut sockets = Vec::new();
+        for _ in 0..MAX_CONNECTIONS {
+            sockets.push(upgrade(address, Some(ORIGIN), &protocols).await.unwrap());
+        }
+        assert_eq!(
+            upgrade(address, Some(ORIGIN), &protocols).await.err(),
+            Some(StatusCode::SERVICE_UNAVAILABLE)
+        );
+
+        let mut closed = sockets.pop().unwrap();
+        closed.close(None).await.unwrap();
+        while closed.next().await.is_some() {}
+        let mut admitted = None;
+        for _ in 0..50 {
+            match upgrade(address, Some(ORIGIN), &protocols).await {
+                Ok(socket) => {
+                    admitted = Some(socket);
+                    break;
+                }
+                Err(status) => assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE),
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(admitted.is_some());
+    }
+}
+
+#[cfg(test)]
+mod issue_ticket_tests {
+    use std::net::SocketAddr;
+
+    use serde_json::{Value, json};
+
+    use super::backup_events_tests::{BACKUP, KEY, ORIGIN, queued, serve};
+    use super::*;
+    use crate::server::database::mock::OWNER;
+
+    #[tokio::test]
+    async fn issues_a_ticket_only_for_an_allowed_origin_and_an_existing_backup() {
+        let client = reqwest::Client::new();
+        let post = |address: SocketAddr, token: &'static str, body: Value| {
+            client
+                .post(format!(
+                    "http://{address}/v2/backups/{BACKUP}/events/ticket"
+                ))
+                .bearer_auth(token)
+                .json(&body)
+                .send()
+        };
+        let enabled = serve(queued(), &[ORIGIN]).await;
+        for (address, token, body, status) in [
+            (enabled, "wrong", json!({"origin":ORIGIN}), 401),
+            (
+                enabled,
+                "secret",
+                json!({"origin":"https://other.example"}),
+                403,
+            ),
+            (
+                enabled,
+                "secret",
+                json!({"origin":ORIGIN,"backup_id":BACKUP}),
+                422,
+            ),
+            (enabled, "secret", json!({"origin":"a".repeat(1024)}), 413),
+            (
+                serve(queued(), &[]).await,
+                "secret",
+                json!({"origin":ORIGIN}),
+                404,
+            ),
+            (
+                serve(None, &[ORIGIN]).await,
+                "secret",
+                json!({"origin":ORIGIN}),
+                404,
+            ),
+        ] {
+            let response = post(address, token, body.clone()).await.unwrap();
+            assert_eq!(response.status().as_u16(), status, "{body}");
+        }
+
+        let response = post(enabled, "secret", json!({"origin":ORIGIN}))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let issued: Value = response.json().await.unwrap();
+        assert_eq!(issued["expires_in"], TICKET_SECONDS);
+        let granted = verify_ticket(
+            &KEY,
+            issued["ticket"].as_str().unwrap(),
+            BACKUP,
+            ORIGIN,
+            chrono::Utc::now().timestamp(),
+        )
+        .unwrap();
+        assert_eq!(granted.owner_id, OWNER);
     }
 }
