@@ -5,9 +5,10 @@ use std::path::PathBuf;
 use tokio::fs;
 
 use crate::chain::common::ContractTokenInfo;
+use crate::chain::id::canonical_chain_id;
+use crate::chain::{evm, tezos};
 use crate::content::html::download_resource;
 use crate::httpclient::HttpClient;
-use crate::url::resolve_url;
 
 pub(crate) mod chan_unity;
 pub mod croquet;
@@ -36,58 +37,21 @@ async fn capture_files(base: &str, dir: &Path, files: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// Extends content handling based on chain, contract address, and token ID.
-/// This function is called after the main content has been downloaded and saved.
+/// Save supplementary files for callers that have a token and an asset URI.
 pub async fn fetch_and_write_extra(
     token: &impl ContractTokenInfo,
     output_path: &Path,
     artifact_url: Option<&str>,
 ) -> Result<Vec<PathBuf>> {
-    fetch_and_write_extra_with_base_url(token, output_path, artifact_url, None).await
-}
-
-/// Extends content handling based on chain, contract address, and token ID.
-/// This function is called after the main content has been downloaded and saved.
-/// For testing purposes, accepts an optional base URL to override the default URLs.
-async fn fetch_and_write_extra_with_base_url(
-    token: &impl ContractTokenInfo,
-    output_path: &Path,
-    artifact_url: Option<&str>,
-    base_url: Option<&str>,
-) -> Result<Vec<PathBuf>> {
-    match (
-        crate::chain::id::canonical_chain_id(token.chain_name()),
-        token.address(),
-    ) {
-        ("eip155:1", address)
-            if address.eq_ignore_ascii_case("0x2A86C5466f088caEbf94e071a77669BAe371CD87") =>
-        {
-            croquet::fetch_croquet_challenge(
-                output_path,
-                token.address(),
-                token.token_id(),
-                base_url,
-            )
-            .await
-        }
-        ("tezos:NetXdQprcVkpaWU", "KT1UcASzQxiWprSmsvpStsxtAZzaRJWR78gz")
-            if artifact_url.is_some() =>
-        {
-            fisherman::fetch_fisherman(
-                output_path,
-                token.address(),
-                token.token_id(),
-                &resolve_url(artifact_url.unwrap()),
-            )
-            .await
-        }
-        // Default case - no extension needed
+    match canonical_chain_id(token.chain_name()).split_once(':') {
+        Some(("eip155", _)) => evm::fetch_contract_extras(token, output_path).await,
+        Some(("tezos", _)) => tezos::fetch_contract_extras(token, output_path, artifact_url).await,
         _ => Ok(Vec::new()),
     }
 }
 
 #[cfg(test)]
-mod tests {
+mod fetch_and_write_extra_tests {
     use super::*;
     use crate::chain::common::ContractTokenId;
     use tempfile::TempDir;

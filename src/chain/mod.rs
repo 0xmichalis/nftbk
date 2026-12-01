@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -9,7 +10,6 @@ use futures_util::{StreamExt, pin_mut, stream};
 use tokio::time::timeout;
 use tracing::{debug, error, info, warn};
 
-use crate::content::extra::fetch_and_write_extra;
 use crate::content::{Options, read_metadata, write_metadata};
 use crate::errors::{endpoint_host, redact_urls};
 use crate::ipfs::url::extract_ipfs_cid;
@@ -304,6 +304,16 @@ pub trait NFTChainProcessor {
     /// Collect all URLs to download from the metadata.
     fn collect_urls(metadata: &Self::Metadata) -> Vec<(String, Options)>;
 
+    /// Save supplementary files for supported contracts after downloading primary content.
+    async fn fetch_extra_content(
+        &self,
+        _token: &Self::ContractTokenId,
+        _output_path: &Path,
+        _metadata: &Self::Metadata,
+    ) -> anyhow::Result<Vec<PathBuf>> {
+        Ok(Vec::new())
+    }
+
     /// Get all IPFS pinning providers available to the processor
     fn ipfs_pinning_providers(&self) -> &[Box<dyn IpfsPinningProvider>];
 
@@ -343,35 +353,24 @@ where
     }
 }
 
-pub async fn process_nfts<C, FExtraUri>(
+pub async fn process_nfts<C>(
     processor: std::sync::Arc<C>,
     tokens: Vec<C::ContractTokenId>,
     config: crate::ProcessManagementConfig,
-    get_extra_content_uri: FExtraUri,
     task_id: Option<String>,
 ) -> anyhow::Result<(crate::ArchiveOutcome, crate::IpfsOutcome)>
 where
     C: NFTChainProcessor + Sync + Send + 'static,
     C::ContractTokenId: ContractTokenInfo,
     C::Metadata: serde::Serialize + serde::de::DeserializeOwned,
-    FExtraUri: Fn(&C::Metadata) -> Option<&str>,
 {
-    process_nfts_with_concurrency(
-        processor,
-        tokens,
-        config,
-        get_extra_content_uri,
-        task_id,
-        NonZeroUsize::MIN,
-    )
-    .await
+    process_nfts_with_concurrency(processor, tokens, config, task_id, NonZeroUsize::MIN).await
 }
 
-pub(crate) async fn process_nfts_with_concurrency<C, FExtraUri>(
+pub(crate) async fn process_nfts_with_concurrency<C>(
     processor: std::sync::Arc<C>,
     tokens: Vec<C::ContractTokenId>,
     config: crate::ProcessManagementConfig,
-    get_extra_content_uri: FExtraUri,
     task_id: Option<String>,
     nft_concurrency: NonZeroUsize,
 ) -> anyhow::Result<(crate::ArchiveOutcome, crate::IpfsOutcome)>
@@ -379,7 +378,6 @@ where
     C: NFTChainProcessor + Sync + Send + 'static,
     C::ContractTokenId: ContractTokenInfo,
     C::Metadata: serde::Serialize + serde::de::DeserializeOwned,
-    FExtraUri: Fn(&C::Metadata) -> Option<&str>,
 {
     let mut files = Vec::new();
     let mut token_pin_mappings = Vec::new();
@@ -540,7 +538,7 @@ where
         // Fetch extra content if needed
         if let Some(out) = output_path
             && let Some(extra_files) = process(
-                fetch_and_write_extra(&token, out, get_extra_content_uri(&metadata)).await,
+                processor.fetch_extra_content(&token, out, &metadata).await,
                 format!("Failed to fetch extra content for {token}"),
                 config.exit_on_error,
                 &mut archive_errors,
@@ -917,6 +915,7 @@ mod process_nfts_tests {
         ipfs_pinning_providers: Vec<Box<dyn IpfsPinningProvider>>,
         fetch_metadata_result: Result<MockMetadata, anyhow::Error>,
         get_uri_result: Result<String, anyhow::Error>,
+        extra_content: Option<Result<(), &'static str>>,
         http_client: crate::httpclient::HttpClient,
     }
 
@@ -931,6 +930,7 @@ mod process_nfts_tests {
                     animation_url: Some("data:text/plain;base64,SGVsbG8gV29ybGQ=".to_string()),
                 }),
                 get_uri_result: Ok("data:application/json;base64,eyJuYW1lIjoiVGVzdCJ9".to_string()),
+                extra_content: None,
                 http_client: crate::httpclient::HttpClient::new(),
             }
         }
@@ -978,6 +978,21 @@ mod process_nfts_tests {
             urls
         }
 
+        async fn fetch_extra_content(
+            &self,
+            _token: &ContractTokenId,
+            output_path: &Path,
+            metadata: &MockMetadata,
+        ) -> anyhow::Result<Vec<PathBuf>> {
+            let Some(result) = self.extra_content else {
+                return Ok(Vec::new());
+            };
+            result.map_err(anyhow::Error::msg)?;
+            let path = output_path.join("extra.txt");
+            tokio::fs::write(&path, &metadata.name).await?;
+            Ok(vec![path])
+        }
+
         fn ipfs_pinning_providers(&self) -> &[Box<dyn IpfsPinningProvider>] {
             &self.ipfs_pinning_providers
         }
@@ -1018,24 +1033,13 @@ mod process_nfts_tests {
         }
     }
 
-    // Helper function to create closures that return None
-    fn get_no_extra_content_uri<M>(_metadata: &M) -> Option<&str> {
-        None
-    }
-
-    // Helper function to create closures that return a static string
-    fn get_extra_content_uri_with_url<M>(_metadata: &M) -> Option<&str> {
-        Some("data:application/json;base64,eyJleHRyYSI6InRlc3QifQ==")
-    }
-
     #[tokio::test]
     async fn test_process_nfts_empty_tokens() {
         let processor = Arc::new(MockProcessor::new());
         let tokens = vec![];
         let config = create_test_config(false);
-        let get_extra_content_uri = get_no_extra_content_uri::<MockMetadata>;
 
-        let result = process_nfts(processor, tokens, config, get_extra_content_uri, None).await;
+        let result = process_nfts(processor, tokens, config, None).await;
 
         assert!(result.is_ok());
         let (archive_out, ipfs_out) = result.unwrap();
@@ -1051,9 +1055,8 @@ mod process_nfts_tests {
             Arc::new(MockProcessor::new().with_output_path(temp_dir.path().to_path_buf()));
         let tokens = vec![create_test_token()];
         let config = create_test_config(false);
-        let get_extra_content_uri = get_no_extra_content_uri::<MockMetadata>;
 
-        let result = process_nfts(processor, tokens, config, get_extra_content_uri, None).await;
+        let result = process_nfts(processor, tokens, config, None).await;
 
         assert!(result.is_ok());
         let (archive_out, ipfs_out) = result.unwrap();
@@ -1069,9 +1072,8 @@ mod process_nfts_tests {
         let tokens = vec![create_test_token()];
         let shutdown_flag = Arc::new(AtomicBool::new(true));
         let config = create_test_config_with_shutdown(false, shutdown_flag);
-        let get_extra_content_uri = get_no_extra_content_uri::<MockMetadata>;
 
-        let result = process_nfts(processor, tokens, config, get_extra_content_uri, None).await;
+        let result = process_nfts(processor, tokens, config, None).await;
 
         assert!(result.is_err());
         let error_msg = result.unwrap_err().to_string();
@@ -1085,9 +1087,8 @@ mod process_nfts_tests {
         );
         let tokens = vec![create_test_token()];
         let config = create_test_config(true); // exit_on_error = true
-        let get_extra_content_uri = get_no_extra_content_uri::<MockMetadata>;
 
-        let result = process_nfts(processor, tokens, config, get_extra_content_uri, None).await;
+        let result = process_nfts(processor, tokens, config, None).await;
 
         assert!(result.is_err());
         let error_msg = result.unwrap_err().to_string();
@@ -1102,9 +1103,8 @@ mod process_nfts_tests {
         );
         let tokens = vec![create_test_token()];
         let config = create_test_config(false); // exit_on_error = false
-        let get_extra_content_uri = get_no_extra_content_uri::<MockMetadata>;
 
-        let result = process_nfts(processor, tokens, config, get_extra_content_uri, None).await;
+        let result = process_nfts(processor, tokens, config, None).await;
 
         assert!(result.is_ok());
         let (archive_out, ipfs_out) = result.unwrap();
@@ -1126,9 +1126,8 @@ mod process_nfts_tests {
             Arc::new(MockProcessor::new().with_output_path(temp_dir.path().to_path_buf()));
         let tokens = vec![create_test_token()];
         let config = create_test_config(false);
-        let get_extra_content_uri = get_no_extra_content_uri::<MockMetadata>;
 
-        let result = process_nfts(processor, tokens, config, get_extra_content_uri, None).await;
+        let result = process_nfts(processor, tokens, config, None).await;
 
         assert!(result.is_ok());
         let (archive_out, ipfs_out) = result.unwrap();
@@ -1152,9 +1151,8 @@ mod process_nfts_tests {
             },
         ];
         let config = create_test_config(false);
-        let get_extra_content_uri = get_no_extra_content_uri::<MockMetadata>;
 
-        let result = process_nfts(processor, tokens, config, get_extra_content_uri, None).await;
+        let result = process_nfts(processor, tokens, config, None).await;
 
         assert!(result.is_ok());
         let (archive_out, ipfs_out) = result.unwrap();
@@ -1180,9 +1178,8 @@ mod process_nfts_tests {
             },
         ];
         let config = create_test_config(false); // Don't exit on error
-        let get_extra_content_uri = get_no_extra_content_uri::<MockMetadata>;
 
-        let result = process_nfts(processor, tokens, config, get_extra_content_uri, None).await;
+        let result = process_nfts(processor, tokens, config, None).await;
 
         assert!(result.is_ok());
         let (archive_out, ipfs_out) = result.unwrap();
@@ -1195,30 +1192,57 @@ mod process_nfts_tests {
     #[tokio::test]
     async fn test_process_nfts_extra_content() {
         let temp_dir = TempDir::new().unwrap();
-        let processor =
-            Arc::new(MockProcessor::new().with_output_path(temp_dir.path().to_path_buf()));
+        let mut processor = MockProcessor::new().with_output_path(temp_dir.path().to_path_buf());
+        processor.extra_content = Some(Ok(()));
         let tokens = vec![create_test_token()];
         let config = create_test_config(false);
-        let get_extra_content_uri = get_extra_content_uri_with_url::<MockMetadata>;
 
-        let result = process_nfts(processor, tokens, config, get_extra_content_uri, None).await;
+        let (archive_out, ipfs_out) = process_nfts(Arc::new(processor), tokens, config, None)
+            .await
+            .unwrap();
+        let extra = temp_dir.path().join("extra.txt");
+        assert_eq!(archive_out.files.last(), Some(&extra));
+        assert_eq!(tokio::fs::read_to_string(extra).await.unwrap(), "Test NFT");
+        assert!(archive_out.errors.is_empty());
+        assert!(ipfs_out.errors.is_empty());
+    }
 
-        assert!(result.is_ok());
-        let (archive_out, ipfs_out) = result.unwrap();
-        // Should have files including potential extra content (metadata and content from data URLs)
-        assert!(!archive_out.files.is_empty());
-        assert!(archive_out.errors.is_empty()); // No errors with data URLs
-        assert!(ipfs_out.pin_requests.is_empty());
+    #[tokio::test]
+    async fn reports_extra_content_errors_as_archive_errors() {
+        let temp_dir = TempDir::new().unwrap();
+        let mut processor = MockProcessor::new().with_output_path(temp_dir.path().to_path_buf());
+        processor.extra_content = Some(Err("supplementary download failed"));
+        let processor = Arc::new(processor);
+        let token = create_test_token();
+        let expected =
+            format!("Failed to fetch extra content for {token}: supplementary download failed");
+
+        let (archive, ipfs) = process_nfts(
+            processor.clone(),
+            vec![token.clone()],
+            create_test_config(false),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(archive.errors.as_slice(), std::slice::from_ref(&expected));
+        assert!(ipfs.errors.is_empty());
+
+        let error = process_nfts(processor, vec![token], create_test_config(true), None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), expected);
     }
 
     #[tokio::test]
     async fn test_process_nfts_no_output_path() {
-        let processor = Arc::new(MockProcessor::new()); // No output path
+        let mut processor = MockProcessor::new();
+        processor.extra_content = Some(Err("extra content requires an output path"));
+        let processor = Arc::new(processor);
         let tokens = vec![create_test_token()];
-        let config = create_test_config(false);
-        let get_extra_content_uri = get_no_extra_content_uri::<MockMetadata>;
+        let config = create_test_config(true);
 
-        let result = process_nfts(processor, tokens, config, get_extra_content_uri, None).await;
+        let result = process_nfts(processor, tokens, config, None).await;
 
         assert!(result.is_ok());
         let (archive_out, ipfs_out) = result.unwrap();
@@ -1267,6 +1291,7 @@ mod process_nfts_tests {
 
         // Create processor with IPFS URLs for testing IPFS pinning
         let processor = Arc::new(MockProcessor {
+            extra_content: None,
             output_path: Some(temp_dir.path().to_path_buf()),
             ipfs_pinning_providers: vec![Box::new(ipfs_client) as Box<dyn IpfsPinningProvider>],
             fetch_metadata_result: Ok(MockMetadata {
@@ -1286,10 +1311,7 @@ mod process_nfts_tests {
         let tokens = vec![create_test_token()];
         let config = create_test_config(false);
 
-        let (archive_out, ipfs_out) =
-            process_nfts(processor, tokens, config, get_no_extra_content_uri, None)
-                .await
-                .unwrap();
+        let (archive_out, ipfs_out) = process_nfts(processor, tokens, config, None).await.unwrap();
 
         // Verify results - files should still be created even if IPFS pinning fails
         assert_eq!(archive_out.files.len(), 1); // Only metadata.json (content fetching fails for IPFS URLs)
@@ -1338,6 +1360,7 @@ mod process_nfts_tests {
 
         // Create processor with IPFS URLs for testing IPFS pinning
         let processor = Arc::new(MockProcessor {
+            extra_content: None,
             output_path: Some(temp_dir.path().to_path_buf()),
             ipfs_pinning_providers: vec![Box::new(ipfs_client) as Box<dyn IpfsPinningProvider>],
             fetch_metadata_result: Ok(MockMetadata {
@@ -1357,10 +1380,7 @@ mod process_nfts_tests {
         let tokens = vec![create_test_token()];
         let config = create_test_config(false);
 
-        let (archive_out, ipfs_out) =
-            process_nfts(processor, tokens, config, get_no_extra_content_uri, None)
-                .await
-                .unwrap();
+        let (archive_out, ipfs_out) = process_nfts(processor, tokens, config, None).await.unwrap();
 
         // Verify results - files should still be created even if IPFS auth fails
         assert_eq!(archive_out.files.len(), 1); // Only metadata.json (content fetching fails for IPFS URLs)
@@ -1379,6 +1399,7 @@ mod process_nfts_tests {
 
         // Create a processor that fails on metadata writing (archive operation)
         let processor = Arc::new(MockProcessor {
+            extra_content: None,
             output_path: Some(temp_dir.path().to_path_buf()),
             ipfs_pinning_providers: vec![], // No IPFS providers
             fetch_metadata_result: Ok(MockMetadata {
@@ -1394,9 +1415,8 @@ mod process_nfts_tests {
 
         let tokens = vec![create_test_token()];
         let config = create_test_config(false); // Don't exit on error
-        let get_extra_content_uri = get_no_extra_content_uri::<MockMetadata>;
 
-        let result = process_nfts(processor, tokens, config, get_extra_content_uri, None).await;
+        let result = process_nfts(processor, tokens, config, None).await;
 
         assert!(result.is_ok());
         let (archive_out, ipfs_out) = result.unwrap();
@@ -1432,6 +1452,7 @@ mod process_nfts_tests {
 
         // Create processor with IPFS URLs for testing IPFS pinning
         let processor = Arc::new(MockProcessor {
+            extra_content: None,
             output_path: Some(temp_dir.path().to_path_buf()),
             ipfs_pinning_providers: vec![Box::new(ipfs_client) as Box<dyn IpfsPinningProvider>],
             fetch_metadata_result: Ok(MockMetadata {
@@ -1451,10 +1472,7 @@ mod process_nfts_tests {
         let tokens = vec![create_test_token()];
         let config = create_test_config(false);
 
-        let (archive_out, ipfs_out) =
-            process_nfts(processor, tokens, config, get_no_extra_content_uri, None)
-                .await
-                .unwrap();
+        let (archive_out, ipfs_out) = process_nfts(processor, tokens, config, None).await.unwrap();
 
         // Verify that archive operations succeeded (metadata writing works)
         assert_eq!(archive_out.files.len(), 1); // Should have metadata.json
@@ -1493,6 +1511,7 @@ mod process_nfts_tests {
 
         // Create processor with IPFS URLs but no output path (no archive operations)
         let processor = Arc::new(MockProcessor {
+            extra_content: None,
             output_path: None, // No local storage - only IPFS operations
             ipfs_pinning_providers: vec![Box::new(ipfs_client) as Box<dyn IpfsPinningProvider>],
             fetch_metadata_result: Ok(MockMetadata {
@@ -1509,10 +1528,7 @@ mod process_nfts_tests {
         let tokens = vec![create_test_token()];
         let config = create_test_config(false);
 
-        let (archive_out, ipfs_out) =
-            process_nfts(processor, tokens, config, get_no_extra_content_uri, None)
-                .await
-                .unwrap();
+        let (archive_out, ipfs_out) = process_nfts(processor, tokens, config, None).await.unwrap();
 
         // Verify that no archive operations were attempted
         assert!(archive_out.files.is_empty()); // No files created (no output path)
@@ -1550,6 +1566,7 @@ mod process_nfts_tests {
 
         // Create processor that fails on metadata fetch (archive error) but has IPFS providers
         let processor = Arc::new(MockProcessor {
+            extra_content: None,
             output_path: Some(temp_dir.path().to_path_buf()),
             ipfs_pinning_providers: vec![Box::new(ipfs_client) as Box<dyn IpfsPinningProvider>],
             fetch_metadata_result: Err(anyhow!("Network timeout")), // This should go to archive_errors
@@ -1560,10 +1577,7 @@ mod process_nfts_tests {
         let tokens = vec![create_test_token()];
         let config = create_test_config(false);
 
-        let (archive_out, ipfs_out) =
-            process_nfts(processor, tokens, config, get_no_extra_content_uri, None)
-                .await
-                .unwrap();
+        let (archive_out, ipfs_out) = process_nfts(processor, tokens, config, None).await.unwrap();
 
         // Verify that metadata fetch error went to both archive_errors and ipfs_errors
         assert!(archive_out.files.is_empty()); // No files created due to metadata fetch failure
@@ -1585,6 +1599,7 @@ mod process_nfts_tests {
 
         // Create a processor that fails on metadata fetch
         let processor = Arc::new(MockProcessor {
+            extra_content: None,
             output_path: Some(temp_dir.path().to_path_buf()),
             ipfs_pinning_providers: vec![], // No IPFS providers, but error should still go to both collections
             fetch_metadata_result: Err(anyhow!("Network timeout")),
@@ -1594,9 +1609,8 @@ mod process_nfts_tests {
 
         let tokens = vec![create_test_token()];
         let config = create_test_config(false); // Don't exit on error
-        let get_extra_content_uri = get_no_extra_content_uri::<MockMetadata>;
 
-        let result = process_nfts(processor, tokens, config, get_extra_content_uri, None).await;
+        let result = process_nfts(processor, tokens, config, None).await;
 
         assert!(result.is_ok());
         let (archive_out, ipfs_out) = result.unwrap();
@@ -1646,12 +1660,8 @@ mod process_nfts_tests {
         );
         let tokens = vec![create_test_token()];
         let config = create_test_config(true); // would abort if the failure were reported
-        let get_extra_content_uri = get_no_extra_content_uri::<MockMetadata>;
 
-        let (archive_out, ipfs_out) =
-            process_nfts(processor, tokens, config, get_extra_content_uri, None)
-                .await
-                .unwrap();
+        let (archive_out, ipfs_out) = process_nfts(processor, tokens, config, None).await.unwrap();
 
         assert!(archive_out.errors.is_empty(), "{:?}", archive_out.errors);
         assert!(ipfs_out.errors.is_empty(), "{:?}", ipfs_out.errors);
@@ -1686,12 +1696,8 @@ mod process_nfts_tests {
         );
         let tokens = vec![token];
         let config = create_test_config(false);
-        let get_extra_content_uri = get_no_extra_content_uri::<MockMetadata>;
 
-        let (archive_out, ipfs_out) =
-            process_nfts(processor, tokens, config, get_extra_content_uri, None)
-                .await
-                .unwrap();
+        let (archive_out, ipfs_out) = process_nfts(processor, tokens, config, None).await.unwrap();
 
         assert!(archive_out.files.is_empty());
         assert_eq!(archive_out.errors.len(), 1);
@@ -1723,6 +1729,7 @@ mod process_nfts_tests {
 
         // Create processor with HTTP URLs (not IPFS) to test content download errors
         let processor = Arc::new(MockProcessor {
+            extra_content: None,
             output_path: Some(temp_dir.path().to_path_buf()),
             ipfs_pinning_providers: vec![], // No IPFS providers
             fetch_metadata_result: Ok(MockMetadata {
@@ -1742,10 +1749,7 @@ mod process_nfts_tests {
         let tokens = vec![create_test_token()];
         let config = create_test_config(false);
 
-        let (archive_out, ipfs_out) =
-            process_nfts(processor, tokens, config, get_no_extra_content_uri, None)
-                .await
-                .unwrap();
+        let (archive_out, ipfs_out) = process_nfts(processor, tokens, config, None).await.unwrap();
 
         // Verify that metadata writing succeeded but content download failed
         assert_eq!(archive_out.files.len(), 1); // Should have metadata.json
@@ -1801,6 +1805,7 @@ mod process_nfts_tests {
 
         // Create processor with IPFS URLs for testing IPFS pinning
         let processor = Arc::new(MockProcessor {
+            extra_content: None,
             output_path: Some(temp_dir.path().to_path_buf()),
             ipfs_pinning_providers: vec![Box::new(ipfs_client) as Box<dyn IpfsPinningProvider>],
             fetch_metadata_result: Ok(MockMetadata {
@@ -1820,10 +1825,7 @@ mod process_nfts_tests {
         let tokens = vec![create_test_token()];
         let config = create_test_config(false);
 
-        let (archive_out, ipfs_out) =
-            process_nfts(processor, tokens, config, get_no_extra_content_uri, None)
-                .await
-                .unwrap();
+        let (archive_out, ipfs_out) = process_nfts(processor, tokens, config, None).await.unwrap();
 
         // Verify results - IPFS pinning should work even if content fetching fails
         assert_eq!(archive_out.files.len(), 1); // Only metadata.json (content fetching may fail for IPFS URLs)
@@ -1979,7 +1981,6 @@ mod process_nfts_with_concurrency_tests {
             processor.clone(),
             tokens.clone(),
             config(true),
-            |_| None,
             None,
             NonZeroUsize::new(2).unwrap(),
         );
@@ -2031,7 +2032,6 @@ mod process_nfts_with_concurrency_tests {
             processor.clone(),
             tokens(&["1", "bad-uri", "3"]),
             config(false),
-            |_| None,
             None,
             NonZeroUsize::new(2).unwrap(),
         );
@@ -2069,7 +2069,6 @@ mod process_nfts_with_concurrency_tests {
             Arc::new(processor),
             tokens(&["1", "2", "3"]),
             config(true),
-            |_| None,
             None,
             NonZeroUsize::new(3).unwrap(),
         );
@@ -2109,7 +2108,6 @@ mod process_nfts_with_concurrency_tests {
             processor.clone(),
             tokens(&["stalled-uri", "2", "3", "4"]),
             config(true),
-            |_| None,
             None,
             NonZeroUsize::new(3).unwrap(),
         );
@@ -2155,7 +2153,6 @@ mod process_nfts_with_concurrency_tests {
             Arc::new(processor),
             tokens(&["stalled-uri"]),
             config(true),
-            |_| None,
             None,
         );
         pin_mut!(backup);
@@ -2183,7 +2180,6 @@ mod process_nfts_with_concurrency_tests {
                 shutdown_flag: Some(shutdown.clone()),
                 ..config(false)
             },
-            |_| None,
             None,
             NonZeroUsize::new(2).unwrap(),
         );

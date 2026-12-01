@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow};
@@ -16,12 +16,15 @@ use tezos_rpc::models::block::BlockId;
 use tokio::sync::OnceCell;
 use tracing::debug;
 
-use crate::chain::NFTChainProcessor;
 use crate::chain::common::ContractTokenId;
+use crate::chain::id::canonical_chain_id;
+use crate::chain::{ContractTokenInfo, NFTChainProcessor};
 use crate::content::Options;
+use crate::content::extra::fisherman::fetch_fisherman;
 use crate::errors::endpoint_host;
 use crate::ipfs::IpfsPinningProvider;
 use crate::types::StorageConfig;
+use crate::url::resolve_url;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct NFTMetadata {
@@ -171,6 +174,15 @@ impl NFTChainProcessor for TezosChainProcessor {
         urls_to_download
     }
 
+    async fn fetch_extra_content(
+        &self,
+        token: &ContractTokenId,
+        output_path: &Path,
+        metadata: &NFTMetadata,
+    ) -> Result<Vec<PathBuf>> {
+        fetch_contract_extras(token, output_path, metadata.artifact_uri.as_deref()).await
+    }
+
     async fn get_uri(&self, token: &Self::ContractTokenId) -> anyhow::Result<String> {
         let address = token.address.as_str().try_into()?;
         let token_id = Int::from(token.token_id.as_str())?;
@@ -277,6 +289,17 @@ impl NFTChainProcessor for TezosSnapshot {
         TezosChainProcessor::collect_urls(metadata)
     }
 
+    async fn fetch_extra_content(
+        &self,
+        token: &ContractTokenId,
+        output_path: &Path,
+        metadata: &NFTMetadata,
+    ) -> Result<Vec<PathBuf>> {
+        self.processor
+            .fetch_extra_content(token, output_path, metadata)
+            .await
+    }
+
     fn ipfs_pinning_providers(&self) -> &[Box<dyn IpfsPinningProvider>] {
         self.processor.ipfs_pinning_providers()
     }
@@ -288,6 +311,26 @@ impl NFTChainProcessor for TezosSnapshot {
     fn output_path(&self) -> Option<&std::path::Path> {
         self.processor.output_path()
     }
+}
+
+pub(crate) async fn fetch_contract_extras(
+    token: &impl ContractTokenInfo,
+    output_path: &Path,
+    artifact_url: Option<&str>,
+) -> Result<Vec<PathBuf>> {
+    if canonical_chain_id(token.chain_name()) == "tezos:NetXdQprcVkpaWU"
+        && token.address() == "KT1UcASzQxiWprSmsvpStsxtAZzaRJWR78gz"
+        && let Some(url) = artifact_url
+    {
+        return fetch_fisherman(
+            output_path,
+            token.address(),
+            token.token_id(),
+            &resolve_url(url),
+        )
+        .await;
+    }
+    Ok(Vec::new())
 }
 
 fn contract_error(error: ContractError) -> anyhow::Error {
@@ -475,6 +518,59 @@ pub(crate) mod rpc_fixture {
         let payload =
             base64::engine::general_purpose::STANDARD.encode(json!({"name":name}).to_string());
         format!("data:application/json;base64,{payload}")
+    }
+}
+
+#[cfg(test)]
+mod fetch_extra_content_tests {
+    use super::*;
+    use tempfile::tempdir;
+    use wiremock::matchers::{method, path_regex};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn uses_the_fisherman_artifact_uri_from_metadata() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex("^/artifact/[^/]+$"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"extra content"))
+            .expect(15)
+            .mount(&server)
+            .await;
+        let output = tempdir().unwrap();
+        let snapshot = TezosSnapshot::new(&server.uri(), rpc_fixture::storage(), 0, 1).unwrap();
+        let artifact = format!("{}/artifact", server.uri());
+        let metadata =
+            serde_json::from_value(serde_json::json!({"artifactUri": artifact})).unwrap();
+        let token = ContractTokenId {
+            chain_name: "tezos".into(),
+            address: "KT1UcASzQxiWprSmsvpStsxtAZzaRJWR78gz".into(),
+            token_id: "4".into(),
+        };
+
+        let paths = snapshot
+            .fetch_extra_content(&token, output.path(), &metadata)
+            .await
+            .unwrap();
+        let directory = output
+            .path()
+            .join("tezos:NetXdQprcVkpaWU")
+            .join(&token.address)
+            .join(&token.token_id);
+        assert_eq!(paths.len(), 15);
+        assert!(paths.contains(&directory.join("0.png")));
+        assert!(paths.contains(&directory.join("IBMCGAthin.ttf")));
+        assert_eq!(tokio::fs::read(&paths[0]).await.unwrap(), b"extra content");
+
+        // Server capture can reuse the same files with just the asset URI.
+        let saved = crate::content::extra::fetch_and_write_extra(
+            &token,
+            output.path(),
+            metadata.artifact_uri.as_deref(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved, paths);
     }
 }
 
