@@ -152,6 +152,10 @@ base_url = "https://api.lighthouse.storage"
 bearer_token_env = "LIGHTHOUSE_API_KEY"
 ```
 
+Lighthouse pin lookups search the account file list and stop at the first
+match. A scan returns an error if it needs more than 100 pages of up to 2,000
+files each or takes longer than 60 seconds.
+
 Set the referenced token variables in your environment or `.env`. To enable
 pinning in the CLI, pass `--pin-on-ipfs true` to `create` or `server create`.
 

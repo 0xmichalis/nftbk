@@ -591,6 +591,7 @@ mod find_pin_tests {
             .and(query_param("lastKey", cursor))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "fileList": [file(FILE_ID, CID, &name, Value::Null)],
+                "lastKey": FILE_ID,
             })))
             .expect(1)
             .mount(&server)
