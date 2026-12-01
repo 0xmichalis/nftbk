@@ -128,10 +128,10 @@ intermediate states between checks may be skipped.
 
 ## IPFS pinning
 
-Content can be pinned through multiple providers. Both the
-[IPFS Pinning Service API](https://ipfs.github.io/pinning-services-api-spec/)
-and the [Pinata API](https://docs.pinata.cloud/api-reference/introduction)
-are supported.
+Content can be pinned through multiple providers. nftbk supports the
+[IPFS Pinning Service API](https://ipfs.github.io/pinning-services-api-spec/),
+the [Pinata API](https://docs.pinata.cloud/api-reference/introduction), and
+the [Lighthouse API](https://docs.lighthouse.storage/how-to/pin-cid).
 
 For Filebase settings, see [example_config.toml](../example_config.toml).
 
@@ -141,6 +141,15 @@ For Filebase settings, see [example_config.toml](../example_config.toml).
 type = "pinata"
 base_url = "https://api.pinata.cloud"
 bearer_token_env = "PINATA_TOKEN"
+```
+
+To pin with Lighthouse, reference your Lighthouse API key in the environment.
+
+```toml
+[[ipfs_pinning_provider]]
+type = "lighthouse"
+base_url = "https://api.lighthouse.storage"
+bearer_token_env = "LIGHTHOUSE_API_KEY"
 ```
 
 Set the referenced token variables in your environment or `.env`. To enable
