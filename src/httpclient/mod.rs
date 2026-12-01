@@ -26,6 +26,7 @@ use crate::types::DEFAULT_MAX_CONTENT_REQUEST_RETRIES;
 use crate::url::{is_data_url, resolve_url_with_gateways};
 
 pub mod fetch;
+mod ipfs_size;
 mod limits;
 pub mod retry;
 pub mod stream;
@@ -41,6 +42,7 @@ pub struct HttpClient {
 struct ContentClients {
     decoded: OnceCell<Client>,
     raw: OnceCell<Client>,
+    ipfs_directories: std::sync::Mutex<ipfs_size::DirectoryCache>,
 }
 
 impl fmt::Debug for HttpClient {
@@ -177,6 +179,16 @@ impl HttpClient {
         )
         .await;
         result
+    }
+
+    /// Estimate content bytes without downloading the full asset. IPFS
+    /// content is sized from UnixFS metadata, so a directory counts its files
+    /// rather than the gateway's HTML index.
+    pub async fn estimate_content_size(&self, url: &str) -> anyhow::Result<u64> {
+        if let Some(path) = crate::ipfs::url::extract_ipfs_path(url) {
+            return ipfs_size::estimate(self, url, &path).await;
+        }
+        self.head_content_length(url).await
     }
 
     pub async fn head_content_length(&self, url: &str) -> anyhow::Result<u64> {

@@ -27,7 +27,7 @@ const SHA2_256_MULTIHASH_PREFIX: [u8; 2] = [0x12, 0x20];
 const CIDV0_MULTIHASH_LEN: usize = 34;
 
 /// Decode a CIDv0 (`Qm…`, base58btc sha2-256 multihash) into its multihash bytes.
-fn decode_cidv0(cid: &str) -> Option<Vec<u8>> {
+pub(crate) fn decode_cidv0(cid: &str) -> Option<Vec<u8>> {
     if cid.len() != 46 || !cid.starts_with("Qm") {
         return None;
     }
@@ -47,10 +47,13 @@ fn is_base32_lower(s: &str) -> bool {
 }
 
 /// Unsigned LEB128 varint; a u64 occupies at most 10 bytes.
-fn read_uvarint(bytes: &[u8]) -> Option<(u64, &[u8])> {
+pub(crate) fn read_uvarint(bytes: &[u8]) -> Option<(u64, &[u8])> {
     const MAX_VARINT_LEN: usize = 10;
     let mut value = 0u64;
     for (i, byte) in bytes.iter().enumerate().take(MAX_VARINT_LEN) {
+        if i == MAX_VARINT_LEN - 1 && *byte > 1 {
+            return None;
+        }
         value |= u64::from(byte & 0x7f) << (7 * i);
         if byte & 0x80 == 0 {
             return Some((value, &bytes[i + 1..]));
@@ -105,7 +108,7 @@ fn cidv0_to_cidv1_base32(cid: &str) -> Option<String> {
     ))
 }
 
-fn subdomain_label(cid: &str) -> String {
+pub(crate) fn subdomain_label(cid: &str) -> String {
     if is_cidv0(cid) {
         cidv0_to_cidv1_base32(cid).unwrap_or_else(|| cid.to_string())
     } else {
@@ -113,7 +116,11 @@ fn subdomain_label(cid: &str) -> String {
     }
 }
 
-fn construct_gateway_url(url: &str, ipfs_path: &str, gateway: &IpfsGatewayConfig) -> String {
+pub(crate) fn construct_gateway_url(
+    url: &str,
+    ipfs_path: &str,
+    gateway: &IpfsGatewayConfig,
+) -> String {
     let suffix = url.find(&['?', '#'][..]).map(|i| &url[i..]).unwrap_or("");
     let base = match gateway.gateway_type {
         IpfsGatewayType::Path => {
@@ -132,52 +139,25 @@ fn construct_gateway_url(url: &str, ipfs_path: &str, gateway: &IpfsGatewayConfig
     format!("{base}{suffix}")
 }
 
-fn extract_ipfs_path_from_gateway_url(url: &str) -> Option<String> {
-    let lower = url.to_ascii_lowercase();
-
-    if let Some(idx) = lower.find("/ipfs/") {
-        let path = &url[idx..];
-        let end = path.find(&['?', '#'][..]).unwrap_or(path.len());
-        let ipfs_path = &path[..end];
-        let ipfs_path = ipfs_path.trim_start_matches("/ipfs/");
-        let cid_part = ipfs_path.split('/').next().unwrap_or("");
-        if is_valid_cid(cid_part) {
-            Some(ipfs_path.to_string())
-        } else {
-            None
-        }
-    } else if lower.contains(".ipfs.") {
-        if let Some(domain_start) = lower.find(".ipfs.") {
-            let hash_part = &url[8..domain_start];
-            let domain_end = url[domain_start..]
-                .find('/')
-                .unwrap_or(url[domain_start..].len());
-            let path_part = if domain_end < url[domain_start..].len() {
-                let full_path = &url[domain_start + domain_end..];
-                let end = full_path.find(&['?', '#'][..]).unwrap_or(full_path.len());
-                &full_path[..end]
-            } else {
-                ""
-            };
-
-            let ipfs_path = if path_part.is_empty() {
-                hash_part.to_string()
-            } else {
-                format!("{hash_part}{path_part}")
-            };
-
-            let cid_part = ipfs_path.split('/').next().unwrap_or("");
-            if is_valid_cid(cid_part) {
-                Some(ipfs_path)
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
+fn extract_ipfs_path_from_gateway_url(source: &str) -> Option<String> {
+    let url = ::url::Url::parse(source).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
     }
+    // The parsed host is lowercased. Retain the original label for legacy
+    // gateway links carrying a case-sensitive CIDv0 in the hostname.
+    let (_, authority_and_path) = source.split_once("://")?;
+    let authority = authority_and_path.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit('@').next()?;
+    if let Some((label, _)) = url.host_str()?.split_once(".ipfs.")
+        && let Some(cid) = host.get(..label.len()).filter(|cid| is_valid_cid(cid))
+    {
+        let path = if url.path() == "/" { "" } else { url.path() };
+        return Some(format!("{cid}{path}"));
+    }
+    let (_, ipfs_path) = url.path().split_once("/ipfs/")?;
+    let cid = ipfs_path.split('/').next()?;
+    is_valid_cid(cid).then(|| ipfs_path.to_owned())
 }
 
 pub fn generate_url_for_gateways(
@@ -196,7 +176,7 @@ pub fn generate_url_for_gateways(
     })
 }
 
-fn extract_ipfs_path(url: &str) -> Option<String> {
+pub(crate) fn extract_ipfs_path(url: &str) -> Option<String> {
     // Normalize by stripping query and fragment which sometimes appear on raw CIDs (e.g., fxhash)
     let end = url.find(&['?', '#'][..]).unwrap_or(url.len());
     let base = &url[..end];
@@ -207,7 +187,7 @@ fn extract_ipfs_path(url: &str) -> Option<String> {
     if base.starts_with("ipfs://") {
         return Some(base.trim_start_matches("ipfs://").to_string());
     }
-    if is_valid_cid(base) {
+    if base.split('/').next().is_some_and(is_valid_cid) {
         return Some(base.to_string());
     }
     if let Some(content) = extract_ipfs_path_from_gateway_url(base) {

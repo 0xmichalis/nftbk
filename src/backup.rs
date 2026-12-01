@@ -180,12 +180,11 @@ impl BackupConfig {
         }
     }
 
-    /// Estimate total NFT size (in bytes) via metadata serialization and HTTP
-    /// HEAD requests so content is never fully downloaded. Useful for pricing
-    /// and capacity planning calculations.
-    ///
-    /// TODO: Size estimations for IPFS CIDs that are directories are going to
-    /// be inaccurate, see https://discuss.ipfs.tech/t/calculate-total-size-when-cid-is-a-directory/19832
+    /// Estimate total NFT size (in bytes) without downloading full assets.
+    /// IPFS directories count the size each entry declares in the directory
+    /// block, not the gateway's HTML index. This requires raw-block metadata
+    /// from a gateway. Unavailable sizes are logged and skipped, so the
+    /// result can be a partial estimate.
     pub async fn size(self, span: Option<tracing::Span>) -> Result<u64> {
         async fn size_inner(cfg: BackupConfig) -> Result<u64> {
             let chain_config = &cfg.chain_config.0;
@@ -310,6 +309,122 @@ mod size_tests {
     use crate::chain::tezos::NFTMetadata;
     use crate::chain::tezos::rpc_fixture::*;
     use crate::types::{ChainConfig, ProcessManagementConfig, StorageConfig, TokenConfig};
+
+    #[tokio::test]
+    async fn size_counts_ipfs_directory_entries_from_their_declared_sizes() {
+        use base64::Engine;
+        use data_encoding::BASE32_NOPAD;
+        use sha2::{Digest, Sha256};
+        use wiremock::matchers::{header, method, path, query_param};
+        use wiremock::{Mock, ResponseTemplate};
+
+        fn cid(codec: u8, bytes: &[u8]) -> Vec<u8> {
+            let mut cid = vec![1, codec, 0x12, 32];
+            cid.extend(Sha256::digest(bytes));
+            cid
+        }
+
+        fn raw_path(cid: &[u8]) -> String {
+            format!("/ipfs/b{}", BASE32_NOPAD.encode(cid).to_ascii_lowercase())
+        }
+
+        fn bytes(tag: u8, value: &[u8]) -> Vec<u8> {
+            assert!(value.len() < 128);
+            [vec![tag, value.len() as u8], value.to_vec()].concat()
+        }
+
+        fn link(cid: &[u8], name: &str) -> Vec<u8> {
+            bytes(
+                0x12,
+                &[
+                    bytes(0x0a, cid),
+                    bytes(0x12, name.as_bytes()),
+                    vec![0x18, 99],
+                ]
+                .concat(),
+            )
+        }
+
+        async fn dag_pb(server: &MockServer, node: Vec<u8>, count: u64) -> Vec<u8> {
+            let cid = cid(0x70, &node);
+            Mock::given(method("GET"))
+                .and(path(raw_path(&cid)))
+                .and(query_param("format", "raw"))
+                .and(header("accept", "application/vnd.ipld.raw"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_raw(node, "application/vnd.ipld.raw"),
+                )
+                .expect(count)
+                .mount(server)
+                .await;
+            cid
+        }
+
+        let server = MockServer::start().await;
+        // This is the directory block of the duplicate-files fixture from
+        // gateway-conformance v0.8.1 (specs.ipfs.tech/unixfs/ §5.3.5). Its
+        // links declare every entry's size, so no entry block is requested.
+        let decode = |value| {
+            base64::engine::general_purpose::STANDARD
+                .decode(value)
+                .unwrap()
+        };
+        let directory_block = decode(concat!(
+            "EjgKJAFVEiCqAzzZcA5yzbsQceUzGW1Vh7z+PIJEc+xqq4tMsHtMuxIOYXNjaWktY29w",
+            "eS50eHQYHxIzCiQBVRIgqgM82XAOcs27EHHlMxltVYe8/jyCRHPsaquLTLB7TLsSCWFz",
+            "Y2lpLnR4dBgfEjMKJAFVEiCpSJBPLw9Hm4+Bl2lLMBhLDS7Rwc0qHsD7hdKZoZKkRxIJ",
+            "aGVsbG8udHh0GAwSOQokAXASIMJEoD+zrS7gylUjCBS+hG0/HCiwAgQU+h//gmpjMnqQ",
+            "Eg5tdWx0aWJsb2NrLnR4dBj3CQoCCAE=",
+        ));
+        let selected = dag_pb(&server, directory_block, 1).await;
+        // An internal HAMT link has only the two-digit bucket prefix; the
+        // next shard holds the logical directory name.
+        let shard_data = bytes(0x0a, &[0x08, 5, 0x28, 0x22, 0x30, 0x80, 0x02]);
+        let shard = dag_pb(
+            &server,
+            [link(&selected, "00folder name"), shard_data.clone()].concat(),
+            1,
+        )
+        .await;
+        let root = dag_pb(&server, [link(&shard, "00"), shard_data].concat(), 1).await;
+        let source = format!("{}{}/folder%20name/", server.uri(), raw_path(&root));
+        Mock::given(method("HEAD"))
+            .and(path(format!("{}/folder%20name/", raw_path(&root))))
+            .respond_with(ResponseTemplate::new(200).insert_header("Content-Length", "9000"))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let metadata: NFTMetadata = serde_json::from_value(json!({"artifactUri": source})).unwrap();
+        let serialized = serde_json::to_vec(&metadata).unwrap();
+        let metadata_uri = format!(
+            "data:application/json;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&serialized)
+        );
+        head(BLOCK).mount(&server).await;
+        script(BLOCK, CONTRACT, 42).mount(&server).await;
+        key(BLOCK, 42, 0, &metadata_uri).mount(&server).await;
+        let size = BackupConfig {
+            chain_config: ChainConfig([("tezos".into(), server.uri())].into()),
+            token_config: TokenConfig {
+                chains: [("tezos".into(), vec![format!("{CONTRACT}:0")])].into(),
+            },
+            storage_config: StorageConfig {
+                output_path: None,
+                prune_redundant: false,
+                ipfs_pinning_configs: vec![],
+            },
+            process_config: ProcessManagementConfig {
+                exit_on_error: true,
+                shutdown_flag: None,
+                max_content_request_retries: 0,
+            },
+            task_id: None,
+        }
+        .size(None)
+        .await
+        .unwrap();
+        assert_eq!(size, serialized.len() as u64 + 2 * 31 + 12 + 1271);
+    }
 
     #[tokio::test]
     async fn tezos_concurrent_backup_and_sizing_each_resolve_a_fresh_head() {
