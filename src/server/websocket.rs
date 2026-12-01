@@ -286,6 +286,10 @@ struct Status {
 struct OutputState {
     id: String,
     state: State,
+    /// Reported for archives only. Part of the revision so that clients
+    /// refresh while an archive is being built.
+    #[serde(default)]
+    progress_percent: u8,
 }
 
 #[derive(Serialize)]

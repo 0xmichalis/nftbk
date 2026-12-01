@@ -1,9 +1,9 @@
 use std::fs;
-use std::io::{self, Seek, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::Path as StdPath;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -41,6 +41,32 @@ impl<W: Write, H: Write> Write for TeeWriter<W, H> {
     }
 }
 
+/// Counts the bytes passing through a reader or writer so that another thread
+/// can report how far an archive build has come.
+struct Metered<'a, T> {
+    inner: T,
+    bytes: &'a AtomicU64,
+}
+
+impl<T: Read> Read for Metered<'_, T> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.bytes.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+impl<T: Write> Write for Metered<'_, T> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.bytes.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 pub fn sync_files(files_written: &[std::path::PathBuf]) {
     let mut synced_dirs = std::collections::HashSet::new();
     for file in files_written {
@@ -58,15 +84,21 @@ pub fn sync_files(files_written: &[std::path::PathBuf]) {
     }
 }
 
+/// Archives `out_path` into `zip_path` and returns the archive's SHA-256.
+///
+/// `archived_bytes` grows as content is fed to the archive. It ends at no less
+/// than the total size of the files under `out_path`: tar also counts its
+/// headers and padding.
 pub fn zip_backup(
     out_path: &StdPath,
     zip_path: &StdPath,
     archive_format: String,
     shutdown_flag: Option<Arc<AtomicBool>>,
+    archived_bytes: &AtomicU64,
 ) -> Result<String, String> {
     match archive_format.as_str() {
-        "zip" => zip_backup_zip(out_path, zip_path, shutdown_flag),
-        _ => zip_backup_tar_gz(out_path, zip_path, shutdown_flag),
+        "zip" => zip_backup_zip(out_path, zip_path, shutdown_flag, archived_bytes),
+        _ => zip_backup_tar_gz(out_path, zip_path, shutdown_flag, archived_bytes),
     }
 }
 
@@ -74,13 +106,21 @@ fn zip_backup_zip(
     out_path: &StdPath,
     zip_path: &StdPath,
     shutdown_flag: Option<Arc<AtomicBool>>,
+    archived_bytes: &AtomicU64,
 ) -> Result<String, String> {
     let zip_path_str = zip_path.to_str().unwrap();
     let zip_file =
         fs::File::create(zip_path_str).map_err(|e| format!("Failed to create zip: {e}"))?;
     let mut zip = zip::ZipWriter::new(zip_file);
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-    if let Err(e) = add_dir_to_zip(&mut zip, out_path, out_path, options, shutdown_flag) {
+    if let Err(e) = add_dir_to_zip(
+        &mut zip,
+        out_path,
+        out_path,
+        options,
+        shutdown_flag,
+        archived_bytes,
+    ) {
         return Err(format!("Failed to zip dir: {e}"));
     }
     zip.finish()
@@ -88,7 +128,6 @@ fn zip_backup_zip(
     // Compute SHA256 after writing
     let mut file =
         fs::File::open(zip_path_str).map_err(|e| format!("Failed to open zip for hashing: {e}"))?;
-    use std::io::Read;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 8192];
     loop {
@@ -110,6 +149,7 @@ fn add_dir_to_zip<W: Write + Seek>(
     base: &StdPath,
     options: SimpleFileOptions,
     shutdown_flag: Option<Arc<AtomicBool>>,
+    archived_bytes: &AtomicU64,
 ) -> io::Result<()> {
     for entry in fs::read_dir(src_dir)? {
         check_shutdown_signal(shutdown_flag.as_ref())?;
@@ -122,10 +162,20 @@ fn add_dir_to_zip<W: Write + Seek>(
             .replace(std::path::MAIN_SEPARATOR, "/");
         if path.is_dir() {
             zip.add_directory(format!("{rel_path_str}/"), options)?;
-            add_dir_to_zip(zip, &path, base, options, shutdown_flag.clone())?;
+            add_dir_to_zip(
+                zip,
+                &path,
+                base,
+                options,
+                shutdown_flag.clone(),
+                archived_bytes,
+            )?;
         } else if path.is_file() {
             zip.start_file(rel_path_str, options)?;
-            let mut f = fs::File::open(&path)?;
+            let mut f = Metered {
+                inner: fs::File::open(&path)?,
+                bytes: archived_bytes,
+            };
             io::copy(&mut f, zip)?;
         }
     }
@@ -136,6 +186,7 @@ fn zip_backup_tar_gz(
     out_path: &StdPath,
     zip_path: &StdPath,
     shutdown_flag: Option<Arc<AtomicBool>>,
+    archived_bytes: &AtomicU64,
 ) -> Result<String, String> {
     let zip_path_str = zip_path.to_str().unwrap();
     let tar_gz =
@@ -143,11 +194,14 @@ fn zip_backup_tar_gz(
     let mut hasher = Sha256::new();
     let tee_writer = TeeWriter::new(tar_gz, &mut hasher);
     let enc = GzEncoder::new(tee_writer, Compression::default());
-    let mut tar = tar::Builder::new(enc);
+    let mut tar = tar::Builder::new(Metered {
+        inner: enc,
+        bytes: archived_bytes,
+    });
     if let Err(e) = add_dir_to_tar_gz(&mut tar, out_path, out_path, shutdown_flag) {
         return Err(format!("Failed to tar dir: {e}"));
     }
-    let enc = tar
+    let Metered { inner: enc, .. } = tar
         .into_inner()
         .map_err(|e| format!("Failed to finish tar: {e}"))?;
     enc.finish()
@@ -396,7 +450,9 @@ mod archive_helpers_tests {
 mod zip_backup_tests {
     use std::fs;
     use std::io::{Cursor, Read};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
+    use flate2::read::GzDecoder;
     use sha2::{Digest, Sha256};
     use tempfile::TempDir;
     use zip::{CompressionMethod, ZipArchive};
@@ -411,8 +467,18 @@ mod zip_backup_tests {
         let out = TempDir::new().unwrap();
         let zip_path = out.path().join("backup.zip");
 
-        let checksum = zip_backup(src.path(), &zip_path, "zip".to_string(), None).unwrap();
+        let archived_bytes = AtomicU64::new(0);
 
+        let checksum = zip_backup(
+            src.path(),
+            &zip_path,
+            "zip".to_string(),
+            None,
+            &archived_bytes,
+        )
+        .unwrap();
+
+        assert_eq!(archived_bytes.into_inner(), 14);
         let bytes = fs::read(&zip_path).unwrap();
         assert_eq!(checksum, format!("{:x}", Sha256::digest(&bytes)));
         let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
@@ -422,5 +488,43 @@ mod zip_backup_tests {
         let mut content = String::new();
         file.read_to_string(&mut content).unwrap();
         assert_eq!(content, "{\"name\":\"nft\"}");
+    }
+
+    #[test]
+    fn tar_gz_format_writes_nested_entries_and_returns_their_checksum() {
+        let src = TempDir::new().unwrap();
+        fs::create_dir(src.path().join("nested")).unwrap();
+        fs::write(src.path().join("nested/token.json"), "{\"name\":\"nft\"}").unwrap();
+        let out = TempDir::new().unwrap();
+        let tar_path = out.path().join("backup.tar.gz");
+        let archived_bytes = AtomicU64::new(0);
+
+        let checksum = zip_backup(
+            src.path(),
+            &tar_path,
+            "tar.gz".to_string(),
+            None,
+            &archived_bytes,
+        )
+        .unwrap();
+
+        let bytes = fs::read(&tar_path).unwrap();
+        assert_eq!(checksum, format!("{:x}", Sha256::digest(&bytes)));
+        let mut tar = Vec::new();
+        GzDecoder::new(Cursor::new(bytes))
+            .read_to_end(&mut tar)
+            .unwrap();
+        // Unlike zip, the counter covers the tar framing around the 14 content bytes.
+        assert_eq!(archived_bytes.load(Ordering::Relaxed), tar.len() as u64);
+        let mut archive = tar::Archive::new(Cursor::new(tar));
+        let mut entries = archive.entries().unwrap();
+        let directory = entries.next().unwrap().unwrap();
+        assert!(directory.header().entry_type().is_dir());
+        let mut file = entries.next().unwrap().unwrap();
+        assert_eq!(file.path().unwrap().to_str(), Some("nested/token.json"));
+        let mut content = String::new();
+        file.read_to_string(&mut content).unwrap();
+        assert_eq!(content, "{\"name\":\"nft\"}");
+        assert!(entries.next().is_none());
     }
 }

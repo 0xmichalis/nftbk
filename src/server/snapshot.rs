@@ -1,10 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry};
+use std::convert::Infallible;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use tokio::fs;
+use tokio::time::{self, MissedTickBehavior};
+use tracing::debug;
 use uuid::Uuid;
 
 use crate::StorageConfig;
@@ -15,7 +20,7 @@ use crate::chain::tezos::TezosSnapshot;
 use crate::httpclient::HttpClient;
 use crate::ipfs::url::extract_ipfs_cid;
 use crate::server::AppState;
-use crate::server::database::r#trait::Progress;
+use crate::server::database::r#trait::{Database, Progress};
 use crate::server::model::*;
 
 pub fn failure(code: &str, message: &str) -> Failure {
@@ -527,6 +532,79 @@ pub fn estimate_price(
     ))
 }
 
+/// An archive build stages blobs, writes the archive, then checksums and
+/// imports it. Only the first two report bytes, so they share this much of the
+/// range and the rest is reached when the archive becomes ready. Staging 1 GiB
+/// of incompressible media took about a tenth as long as writing it; the
+/// import is bound by how fast the disk flushes and ranged far wider.
+const ARCHIVE_STAGED_PERCENT: u64 = 5;
+const ARCHIVE_WRITTEN_PERCENT: u64 = 75;
+const ARCHIVE_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
+
+struct ArchiveProgress {
+    content_bytes: u64,
+    staged_bytes: AtomicU64,
+    archived_bytes: Arc<AtomicU64>,
+}
+
+impl ArchiveProgress {
+    fn new(manifest: &Manifest) -> Self {
+        Self {
+            content_bytes: manifest
+                .items
+                .iter()
+                .flat_map(|i| &i.assets)
+                .filter(|a| a.sha256.is_some())
+                .filter_map(|a| a.size_bytes)
+                .fold(0, u64::saturating_add),
+            staged_bytes: AtomicU64::new(0),
+            archived_bytes: Arc::default(),
+        }
+    }
+
+    fn percent(&self) -> u8 {
+        if self.content_bytes == 0 {
+            return 0;
+        }
+        // The counters can pass the content size: tar counts its headers too.
+        let share = |bytes: &AtomicU64, percent: u64| {
+            let done = bytes.load(Ordering::Relaxed).min(self.content_bytes);
+            u128::from(done) * u128::from(percent) / u128::from(self.content_bytes)
+        };
+        let percent = share(&self.staged_bytes, ARCHIVE_STAGED_PERCENT)
+            + share(
+                &self.archived_bytes,
+                ARCHIVE_WRITTEN_PERCENT - ARCHIVE_STAGED_PERCENT,
+            );
+        u8::try_from(percent).expect("Archive progress stays within its range")
+    }
+}
+
+/// Stores the build's progress whenever its percentage moves off the zero the
+/// build started from. That bounds the writes of one build to one per
+/// percentage point. A failed write is retried on the next tick: the value is
+/// advisory and the heartbeat decides whether the operation goes on.
+async fn report_archive_progress(
+    db: &dyn Database,
+    claim: &Claim,
+    progress: &ArchiveProgress,
+) -> Infallible {
+    let mut interval = time::interval(ARCHIVE_PROGRESS_INTERVAL);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut reported = 0;
+    loop {
+        interval.tick().await;
+        let percent = progress.percent();
+        if reported == percent {
+            continue;
+        }
+        match db.progress(claim, Progress::Archiving { percent }).await {
+            Ok(()) => reported = percent,
+            Err(error) => debug!(%error, "Failed to store archive progress"),
+        }
+    }
+}
+
 pub async fn build_archive(state: &AppState, claim: &Claim) -> Result<()> {
     let context = state.db.context(claim).await?;
     let archive: Archive = serde_json::from_value(context["archive"].clone())?;
@@ -545,34 +623,139 @@ pub async fn build_archive(state: &AppState, claim: &Claim) -> Result<()> {
     let staging = state.storage.stage(claim).await?;
     let contents = staging.join("contents");
     fs::create_dir_all(&contents).await?;
-    for asset in manifest.items.iter().flat_map(|i| &i.assets) {
-        let Some(digest) = asset.sha256.as_deref() else {
-            continue;
-        };
-        let target = contents.join(&asset.path);
-        anyhow::ensure!(
-            Path::new(&asset.path)
-                .components()
-                .all(|c| matches!(c, std::path::Component::Normal(_))),
-            "Invalid manifest path"
-        );
-        fs::create_dir_all(target.parent().context("Missing parent")?).await?;
-        fs::copy(state.storage.blob_path(digest)?, target).await?;
-    }
-    fs::write(contents.join("manifest.json"), &raw).await?;
-    let blob = state
-        .storage
-        .build_and_import_archive(
-            state.db.as_ref(),
-            claim,
-            contents,
-            archive.format,
-            state.shutdown_flag.clone(),
-        )
+    // A retried archive starts over from the progress of its failed attempt.
+    state
+        .db
+        .progress(claim, Progress::Archiving { percent: 0 })
         .await?;
+    let progress = ArchiveProgress::new(&manifest);
+    let build = async {
+        for asset in manifest.items.iter().flat_map(|i| &i.assets) {
+            let Some(digest) = asset.sha256.as_deref() else {
+                continue;
+            };
+            let target = contents.join(&asset.path);
+            anyhow::ensure!(
+                Path::new(&asset.path)
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_))),
+                "Invalid manifest path"
+            );
+            fs::create_dir_all(target.parent().context("Missing parent")?).await?;
+            let copied = fs::copy(state.storage.blob_path(digest)?, target).await?;
+            progress.staged_bytes.fetch_add(copied, Ordering::Relaxed);
+        }
+        fs::write(contents.join("manifest.json"), &raw).await?;
+        state
+            .storage
+            .build_and_import_archive(
+                state.db.as_ref(),
+                claim,
+                contents.clone(),
+                archive.format,
+                state.shutdown_flag.clone(),
+                progress.archived_bytes.clone(),
+            )
+            .await
+    };
+    let blob = tokio::select! {
+        blob = build => blob?,
+        never = report_archive_progress(state.db.as_ref(), claim, &progress) => match never {},
+    };
     state.db.progress(claim, Progress::Archived(blob)).await?;
     fs::remove_dir_all(staging).await.ok();
     Ok(())
+}
+
+#[cfg(test)]
+mod percent_tests {
+    use super::*;
+
+    fn progress(content_bytes: u64, staged_bytes: u64, archived_bytes: u64) -> ArchiveProgress {
+        ArchiveProgress {
+            content_bytes,
+            staged_bytes: AtomicU64::new(staged_bytes),
+            archived_bytes: Arc::new(AtomicU64::new(archived_bytes)),
+        }
+    }
+
+    #[test]
+    fn weighs_staging_and_writing_and_leaves_the_rest_for_the_import() {
+        assert_eq!(progress(1000, 0, 0).percent(), 0);
+        assert_eq!(progress(1000, 600, 0).percent(), 3);
+        assert_eq!(progress(1000, 1000, 0).percent(), 5);
+        assert_eq!(progress(1000, 1000, 500).percent(), 40);
+        assert_eq!(progress(1000, 1000, 1000).percent(), 75);
+    }
+
+    #[test]
+    fn rounds_down_so_a_stage_completes_only_with_its_last_byte() {
+        assert_eq!(progress(1000, 999, 0).percent(), 4);
+        assert_eq!(progress(1000, 1000, 999).percent(), 74);
+    }
+
+    #[test]
+    fn clamps_counters_that_pass_the_content_size() {
+        assert_eq!(progress(1000, 2000, u64::MAX).percent(), 75);
+        assert_eq!(progress(u64::MAX, u64::MAX, u64::MAX).percent(), 75);
+    }
+
+    #[test]
+    fn reports_nothing_for_an_archive_without_content() {
+        assert_eq!(progress(0, 0, 4096).percent(), 0);
+    }
+}
+
+#[cfg(test)]
+mod report_archive_progress_tests {
+    use super::*;
+    use crate::server::database::mock::MockDatabase;
+
+    fn claim() -> Claim {
+        let now = Utc::now();
+        serde_json::from_value(serde_json::json!({
+            "operation": {
+                "id": "op", "kind": "archive", "target_id": "archive", "state": "running",
+                "attempts": 1, "created_at": now, "updated_at": now,
+            },
+            "owner_id": "owner", "lease_token": "lease", "plan": [],
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stores_each_change_once_and_retries_a_failed_write() {
+        let db = MockDatabase::default();
+        let claim = claim();
+        let progress = ArchiveProgress {
+            content_bytes: 100,
+            staged_bytes: AtomicU64::new(0),
+            archived_bytes: Arc::default(),
+        };
+        let steps = async {
+            // Ticks without a change off the starting zero store nothing.
+            time::sleep(ARCHIVE_PROGRESS_INTERVAL * 5 / 2).await;
+            assert!(db.archive_progress.lock().unwrap().is_empty());
+
+            progress.staged_bytes.store(100, Ordering::Relaxed);
+            time::sleep(ARCHIVE_PROGRESS_INTERVAL * 2).await;
+            assert_eq!(*db.archive_progress.lock().unwrap(), [5]);
+
+            db.fail_archive_progress.store(true, Ordering::Relaxed);
+            progress.archived_bytes.store(50, Ordering::Relaxed);
+            time::sleep(ARCHIVE_PROGRESS_INTERVAL).await;
+            assert_eq!(*db.archive_progress.lock().unwrap(), [5]);
+
+            db.fail_archive_progress.store(false, Ordering::Relaxed);
+            time::sleep(ARCHIVE_PROGRESS_INTERVAL).await;
+            assert_eq!(*db.archive_progress.lock().unwrap(), [5, 40]);
+        };
+
+        tokio::select! {
+            () = steps => {}
+            never = report_archive_progress(&db, &claim, &progress) => match never {},
+        }
+    }
 }
 
 #[cfg(test)]
@@ -648,6 +831,9 @@ mod build_archive_tests {
         assert_eq!(blob.storage_key, format!("blobs/{digest}"));
         assert_eq!(blob.size_bytes, bytes.len() as u64);
         assert!(!directory.path().join("staging/op/lease").exists());
+        // A build resets the progress of an earlier attempt before it reports any.
+        assert_eq!(db.archive_progress.lock().unwrap()[0], 0);
+        assert!(db.archive_progress.lock().unwrap().is_sorted());
     }
 
     #[tokio::test]

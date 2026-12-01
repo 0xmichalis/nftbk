@@ -1,5 +1,6 @@
 use std::path::Path;
-use std::sync::{Arc, Mutex, atomic::AtomicBool};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 
@@ -17,6 +18,8 @@ pub struct MockDatabase {
     pub creates: Mutex<Vec<Create>>,
     pub blobs: Mutex<Vec<Blob>>,
     pub operation_context: Mutex<Option<Document>>,
+    pub archive_progress: Mutex<Vec<u8>>,
+    pub fail_archive_progress: AtomicBool,
 }
 #[async_trait]
 impl Database for MockDatabase {
@@ -68,6 +71,13 @@ impl Database for MockDatabase {
             .expect("Configure operation context"))
     }
     async fn progress(&self, _claim: &Claim, progress: Progress) -> Result<()> {
+        if let Progress::Archiving { percent } = progress {
+            if self.fail_archive_progress.load(Ordering::Relaxed) {
+                return Err(DatabaseError::LostLease);
+            }
+            self.archive_progress.lock().unwrap().push(percent);
+            return Ok(());
+        }
         let mut context = self.operation_context.lock().unwrap();
         let context = context.as_mut().expect("Configure operation context");
         if let Progress::Items(items) = &progress {

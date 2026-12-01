@@ -1,5 +1,9 @@
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU64},
+};
+use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
 use base64::Engine;
@@ -10,6 +14,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
+use tracing::debug;
 use uuid::Uuid;
 
 use crate::server::archive::zip_backup;
@@ -102,11 +107,13 @@ impl BlobStore {
         contents: PathBuf,
         format: ArchiveFormat,
         shutdown: Arc<AtomicBool>,
+        archived_bytes: Arc<AtomicU64>,
     ) -> Result<Blob> {
         let path = self
             .staging_path(claim)?
             .join(format!("archive.{}", format.as_str()));
         let output = path.clone();
+        let started = Instant::now();
         // Trust the checksum only for the completed archive in this lease's staging directory.
         let sha256 = tokio::task::spawn_blocking(move || {
             zip_backup(
@@ -114,11 +121,15 @@ impl BlobStore {
                 &output,
                 format.as_str().to_string(),
                 Some(shutdown),
+                &archived_bytes,
             )
         })
         .await?
         .map_err(anyhow::Error::msg)?;
-        self.import_hashed(db, claim, &path, sha256).await
+        let written = started.elapsed();
+        let blob = self.import_hashed(db, claim, &path, sha256).await?;
+        debug!(?written, imported = ?started.elapsed() - written, "Stored archive");
+        Ok(blob)
     }
     async fn import_hashed(
         &self,

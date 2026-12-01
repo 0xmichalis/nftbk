@@ -115,7 +115,8 @@ not to that HTTP proxy.
    `captured_count`, `failed_count`, and `outputs_revision`. Refresh the
    authoritative REST representation when the frame arrives.
    `outputs_revision` also changes as linked archives or pin sets are added
-   or change state, even when the parent backup does not change.
+   or change state, and as an archive's `progress_percent` advances, even
+   when the parent backup does not change.
 4. Keep normal REST reads available if the WebSocket is unavailable. If
    reconnecting, back off and request a fresh ticket. There is no event
    replay: each connection starts with the latest snapshot.
