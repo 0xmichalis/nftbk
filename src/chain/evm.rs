@@ -1,5 +1,5 @@
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use alloy_primitives::{Address, Bytes, U256};
@@ -11,8 +11,10 @@ use tokio::time::sleep;
 use tracing::debug;
 
 use crate::chain::common::{ContractTokenId, NFTAttribute};
+use crate::chain::id::canonical_chain_id;
 use crate::chain::{ContractTokenInfo, NFTChainProcessor};
 use crate::content::Options;
+use crate::content::extra::croquet::fetch_croquet_challenge;
 use crate::errors::endpoint_host;
 use crate::httpclient::HttpClient;
 use crate::ipfs::IpfsPinningProvider;
@@ -392,6 +394,15 @@ impl NFTChainProcessor for EvmChainProcessor {
         Self::collect_metadata_urls(metadata, None)
     }
 
+    async fn fetch_extra_content(
+        &self,
+        token: &ContractTokenId,
+        output_path: &Path,
+        _metadata: &NFTMetadata,
+    ) -> Result<Vec<PathBuf>> {
+        fetch_contract_extras(token, output_path).await
+    }
+
     async fn get_uri(&self, token: &Self::ContractTokenId) -> anyhow::Result<String> {
         let token_addr = token.address().parse::<Address>()?;
         let token_id = U256::from_str_radix(token.token_id(), 10)?;
@@ -480,6 +491,17 @@ impl NFTChainProcessor for EvmBackupProcessor {
         EvmChainProcessor::collect_metadata_urls(&metadata.metadata, metadata.image_hash.as_deref())
     }
 
+    async fn fetch_extra_content(
+        &self,
+        token: &ContractTokenId,
+        output_path: &Path,
+        metadata: &EvmBackupMetadata,
+    ) -> Result<Vec<PathBuf>> {
+        self.0
+            .fetch_extra_content(token, output_path, &metadata.metadata)
+            .await
+    }
+
     fn ipfs_pinning_providers(&self) -> &[Box<dyn IpfsPinningProvider>] {
         self.0.ipfs_pinning_providers()
     }
@@ -491,6 +513,20 @@ impl NFTChainProcessor for EvmBackupProcessor {
     fn output_path(&self) -> Option<&std::path::Path> {
         self.0.output_path()
     }
+}
+
+pub(crate) async fn fetch_contract_extras(
+    token: &impl ContractTokenInfo,
+    output_path: &Path,
+) -> Result<Vec<PathBuf>> {
+    if canonical_chain_id(token.chain_name()) == "eip155:1"
+        && token
+            .address()
+            .eq_ignore_ascii_case("0x2A86C5466f088caEbf94e071a77669BAe371CD87")
+    {
+        return fetch_croquet_challenge(output_path, token.address(), token.token_id(), None).await;
+    }
+    Ok(Vec::new())
 }
 
 fn niftygateway_media_path(url: &str) -> Option<&str> {
@@ -525,7 +561,7 @@ async fn handle_special_contract_uri(
     token_address: &str,
     token_id: &U256,
 ) -> anyhow::Result<Option<String>> {
-    if crate::chain::id::canonical_chain_id(chain_name) != "eip155:1" {
+    if canonical_chain_id(chain_name) != "eip155:1" {
         return Ok(None);
     }
 
@@ -779,6 +815,71 @@ mod get_uri_tests {
             };
             assert_eq!(processor.get_uri(&token).await.unwrap(), uri);
         }
+    }
+}
+
+#[cfg(test)]
+mod fetch_extra_content_tests {
+    use super::*;
+    use tempfile::tempdir;
+    use wiremock::MockServer;
+
+    #[tokio::test]
+    async fn reuses_croquet_files_for_ethereum_mainnet_only() {
+        let server = MockServer::start().await;
+        let output = tempdir().unwrap();
+        let processor = EvmBackupProcessor::new(
+            &server.uri(),
+            StorageConfig {
+                output_path: Some(output.path().into()),
+                prune_redundant: false,
+                ipfs_pinning_configs: vec![],
+            },
+            0,
+        )
+        .await
+        .unwrap();
+        let metadata = serde_json::from_str("{}").unwrap();
+        let mut token = ContractTokenId {
+            chain_name: "ethereum".into(),
+            address: "0x2a86c5466f088caebf94e071a77669bae371cd87".into(),
+            token_id:
+                "25811853076941608055270457512038717433705462539422789705262203111341130500763"
+                    .into(),
+        };
+        let build = output
+            .path()
+            .join("eip155:1")
+            .join(&token.address)
+            .join(&token.token_id)
+            .join("Build");
+        tokio::fs::create_dir_all(&build).await.unwrap();
+        let files = [
+            "bb0101_uncompressed.data",
+            "bb0101_uncompressed.framework.js",
+            "bb0101_uncompressed.loader.js",
+            "bb0101_uncompressed.wasm",
+        ]
+        .map(|name| build.join(name));
+        for file in &files {
+            tokio::fs::write(file, b"saved content").await.unwrap();
+        }
+
+        assert_eq!(
+            processor
+                .fetch_extra_content(&token, output.path(), &metadata)
+                .await
+                .unwrap(),
+            files
+        );
+        token.chain_name = "polygon".into();
+        assert!(
+            processor
+                .fetch_extra_content(&token, output.path(), &metadata)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }
 

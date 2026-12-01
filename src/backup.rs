@@ -103,7 +103,6 @@ impl BackupConfig {
                             processor,
                             tokens,
                             process_config,
-                            |metadata| metadata.artifact_uri.as_deref(),
                             cfg.task_id.clone(),
                             nft_concurrency,
                         )
@@ -122,7 +121,6 @@ impl BackupConfig {
                             processor,
                             tokens,
                             process_config,
-                            |_metadata| None,
                             cfg.task_id.clone(),
                             nft_concurrency,
                         )
