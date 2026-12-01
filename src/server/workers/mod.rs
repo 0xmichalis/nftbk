@@ -65,7 +65,7 @@ async fn run(state: AppState, claim: Claim) {
         Some(Ok(Ok(()))) | None => {}
         Some(Ok(Err(error))) => {
             let message = crate::errors::redact_urls(&error.to_string());
-            warn!(operation_id=%claim.operation.id,error=%message,"Operation failed");
+            warn!(error=%message,"Operation failed");
             let _ = state
                 .db
                 .progress(
@@ -422,5 +422,55 @@ async fn prune(state: &AppState, last_staging_cleanup: &mut tokio::time::Instant
             }
         }
         Err(error) => error!(%error,"Could not schedule blob cleanup"),
+    }
+}
+
+#[cfg(test)]
+mod run_tests {
+    use std::fs::File;
+    use std::sync::{Arc, Mutex};
+
+    use chrono::Utc;
+    use tracing::instrument::WithSubscriber;
+
+    use super::*;
+    use crate::server::database::mock::{MockDatabase, state};
+
+    #[tokio::test]
+    async fn logs_failures_with_operation_context() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = directory.path().join("worker.log");
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(File::create(&log).unwrap())
+            .finish();
+        let db = MockDatabase {
+            operation_context: Mutex::new(Some(json!({}))),
+            ..Default::default()
+        };
+        let claim: Claim = serde_json::from_value(json!({
+            "operation": {
+                "id": "operation-1", "kind": "unsupported", "target_id": "target",
+                "state": "running", "attempts": 3, "created_at": Utc::now(),
+                "updated_at": Utc::now(), "error": null},
+            "owner_id": "owner", "lease_token": "lease", "specification": null,
+            "plan": []
+        }))
+        .unwrap();
+
+        run(state(Arc::new(db), directory.path()), claim)
+            .with_subscriber(subscriber)
+            .await;
+
+        let output = std::fs::read_to_string(log).unwrap();
+        let failure = output
+            .lines()
+            .find(|line| line.contains("Operation failed"))
+            .unwrap_or_else(|| panic!("{output}"));
+        assert!(failure.contains("Unknown operation kind"), "{output}");
+        assert_eq!(failure.matches("operation_id=operation-1").count(), 1);
+        assert!(failure.contains("operation_kind=unsupported"), "{output}");
+        assert!(failure.contains("attempt=3"), "{output}");
     }
 }
