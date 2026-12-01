@@ -1214,6 +1214,7 @@ mod content_tests {
             backup_id: Uuid::new_v4().to_string(),
             created_at: Utc::now(),
             state: State::Ready,
+            progress_percent: 100,
             format: ArchiveFormat::Zip,
             expires_at: None,
             sha256: Some(digest.clone()),

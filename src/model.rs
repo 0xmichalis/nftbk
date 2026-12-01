@@ -195,6 +195,10 @@ pub struct Archive {
     pub backup_id: String,
     pub created_at: DateTime<Utc>,
     pub state: State,
+    /// Share of the archive build completed, from 0 to 100.
+    #[serde(default)]
+    #[schema(maximum = 100)]
+    pub progress_percent: u8,
     pub format: ArchiveFormat,
     pub expires_at: Option<DateTime<Utc>>,
     pub sha256: Option<String>,

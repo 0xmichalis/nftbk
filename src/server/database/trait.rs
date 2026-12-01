@@ -104,6 +104,11 @@ pub enum Progress {
         manifest_sha256: String,
         state: State,
     },
+    /// How far a running archive build has come. Advisory: it never finishes
+    /// the operation.
+    Archiving {
+        percent: u8,
+    },
     Archived(Blob),
     Quoted {
         plan: Vec<Item>,

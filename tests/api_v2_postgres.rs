@@ -189,6 +189,7 @@ async fn migrates_legacy_records_without_losing_locations_or_ipfs_coverage() {
             .unwrap(),
         "nftbk-legacy-task.zip"
     );
+    assert_eq!(backup.archives[0].progress_percent, 100);
     assert_eq!(backup.pin_sets[0].eligible_nft_count, 1);
     assert_eq!(backup.pin_sets[0].protected_nft_count, 1);
     assert_eq!(backup.pin_sets[0].skipped_nft_count, 1);
@@ -298,6 +299,7 @@ async fn captures_original_metadata_and_runs_independent_archive_and_download_li
     let captured: Backup = serde_json::from_slice(&body).unwrap();
     assert_eq!(captured.state, State::Ready);
     assert_eq!(captured.archives[0].state, State::Ready);
+    assert_eq!(captured.archives[0].progress_percent, 100);
     let manifest: Manifest = serde_json::from_slice(
         &state
             .storage
@@ -854,6 +856,23 @@ async fn retry_creates_a_readable_attempt_and_deletion_failures_retain_history()
     let backup = create_for_owner(&database.db, &owner, specification(), vec![]).await;
     complete_capture(&database.db, &[None]).await;
     let archive = database.db.claim().await.unwrap().unwrap();
+    // Progress is stored without finishing the operation, so the lease still fails it below.
+    database
+        .db
+        .progress(&archive, Progress::Archiving { percent: 40 })
+        .await
+        .unwrap();
+    let building: Archive = serde_json::from_value(
+        database
+            .db
+            .get(Resource::Archive, &owner, &backup.archives[0].id)
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(building.state, State::Running);
+    assert_eq!(building.progress_percent, 40);
     database
         .db
         .progress(
@@ -1672,9 +1691,11 @@ async fn streams_owner_scoped_backup_and_archive_status_without_exposing_ticket_
     assert_eq!(changed["backup_id"], initial["backup_id"]);
     assert_ne!(changed["outputs_revision"], initial["outputs_revision"]);
 
-    // A new pin set and its later transition each change the revision.
+    // Archive progress, a new pin set and its later transition each change the revision.
     let mut changed = changed;
     for statement in [
+        "UPDATE archives SET progress_percent=40
+         WHERE backup_id=$1::text::uuid AND owner_id=$2::text::uuid",
         "INSERT INTO pin_sets(backup_id,owner_id,state,provider_ids)
          VALUES($1::text::uuid,$2::text::uuid,'queued','{}')",
         "UPDATE pin_sets SET state='running'

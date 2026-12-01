@@ -61,6 +61,7 @@ erDiagram
         uuid backup_id FK
         uuid owner_id FK
         text state
+        smallint progress_percent
         text format
         text sha256 FK
         timestamptz expires_at

@@ -175,7 +175,7 @@ impl Database for Db {
                 'captured_count', items.captured,
                 'failed_count', items.failed,
                 'archives', COALESCE((
-                    SELECT jsonb_agg(jsonb_build_object('id', a.id, 'state', a.state) ORDER BY a.id)
+                    SELECT jsonb_agg(jsonb_build_object('id', a.id, 'state', a.state, 'progress_percent', a.progress_percent) ORDER BY a.id)
                     FROM archives a WHERE a.owner_id=b.owner_id AND a.backup_id=b.id
                 ), '[]'::jsonb),
                 'pin_sets', COALESCE((
@@ -725,8 +725,16 @@ impl Database for Db {
             } => {
                 sqlx::query("UPDATE backups SET state=$2,manifest_sha256=$3,updated_at=now() WHERE id=$1::text::uuid").bind(&claim.operation.target_id).bind(state_name(&state)).bind(manifest_sha256).execute(&mut *tx).await?;
             }
+            Progress::Archiving { percent } => {
+                sqlx::query("UPDATE archives SET progress_percent=$2 WHERE id=$1::text::uuid")
+                    .bind(&claim.operation.target_id)
+                    .bind(i16::from(percent))
+                    .execute(&mut *tx)
+                    .await?;
+                finish = false;
+            }
             Progress::Archived(blob) => {
-                sqlx::query("UPDATE archives SET state=CASE WHEN EXISTS(SELECT 1 FROM backup_items i WHERE i.backup_id=archives.backup_id AND i.state IN('failed','partial','unsupported')) THEN 'partial' ELSE 'ready' END,sha256=$2,storage_key=$3,size_bytes=$4,expires_at=now()+make_interval(days=>retention_days),error=NULL WHERE id=$1::text::uuid")
+                sqlx::query("UPDATE archives SET progress_percent=100,state=CASE WHEN EXISTS(SELECT 1 FROM backup_items i WHERE i.backup_id=archives.backup_id AND i.state IN('failed','partial','unsupported')) THEN 'partial' ELSE 'ready' END,sha256=$2,storage_key=$3,size_bytes=$4,expires_at=now()+make_interval(days=>retention_days),error=NULL WHERE id=$1::text::uuid")
                     .bind(&claim.operation.target_id).bind(blob.sha256).bind(blob.storage_key).bind(to_i64(blob.size_bytes)?).execute(&mut *tx).await?;
             }
             Progress::Quoted {
