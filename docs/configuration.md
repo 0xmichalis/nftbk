@@ -152,7 +152,11 @@ base_url = "https://api.lighthouse.storage"
 bearer_token_env = "LIGHTHOUSE_API_KEY"
 ```
 
-Lighthouse pin lookups search the account file list and stop at the first
+Lighthouse queues CID pins for migration. nftbk tracks the migration request
+and uses a unique file name to identify the resulting account file for status
+checks and deletion.
+
+Lighthouse file lookups search the account file list and stop at the first
 match. A scan returns an error if it needs more than 100 pages of up to 2,000
 files each or takes longer than 60 seconds.
 

@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use reqwest::{Client, RequestBuilder, Response, StatusCode, Url, redirect, retry};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 use tokio::io::AsyncReadExt;
 use uuid::Uuid;
@@ -24,6 +24,8 @@ const FILES_PER_PAGE: usize = 2_000;
 const MAX_FILE_PAGES: usize = 100;
 const MAX_PAGE_BYTES: u64 = 8 * 1024 * 1024;
 const FILE_SCAN_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_PIN_RESPONSE_BYTES: u64 = 16 * 1024;
+const MIGRATION_ID_PREFIX: &str = "migration:";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -41,6 +43,16 @@ struct FileRecord {
     file_size_in_bytes: Option<FileSize>,
 }
 
+impl FileRecord {
+    fn size(&self) -> Option<u64> {
+        match &self.file_size_in_bytes {
+            Some(FileSize::Bytes(size)) => Some(*size),
+            Some(FileSize::Text(size)) => size.parse().ok(),
+            None => None,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum FileSize {
@@ -55,7 +67,45 @@ struct PinCid<'a> {
     file_name: &'a str,
 }
 
+#[derive(Deserialize)]
+struct PinSubmission {
+    #[serde(rename = "requestID")]
+    request_id: String,
+}
+
+#[derive(Deserialize)]
+struct PinMigration {
+    #[serde(flatten)]
+    file: FileRecord,
+    #[serde(rename = "requestID")]
+    request_id: String,
+    #[serde(rename = "cidStatus")]
+    status: MigrationStatus,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum MigrationStatus {
+    Queued,
+    #[serde(alias = "complete", alias = "success", alias = "done")]
+    Completed,
+    #[serde(alias = "error", alias = "rejected")]
+    Failed,
+    #[serde(other)]
+    Processing,
+}
+
 const NFTBK_PIN_ID: &str = "nftbk_pin_id";
+const NFTBK_PIN_NAME_PREFIX: &str = "nftbk-";
+
+fn pin_id_from_name(name: &str) -> Option<Uuid> {
+    let name = name.strip_prefix(NFTBK_PIN_NAME_PREFIX)?;
+    let (id, suffix) = name.split_at_checked(uuid::fmt::Hyphenated::LENGTH)?;
+    if !suffix.is_empty() && !suffix.starts_with('-') {
+        return None;
+    }
+    Uuid::parse_str(id).ok()
+}
 
 #[derive(Clone)]
 pub struct LighthouseClient {
@@ -127,26 +177,55 @@ impl LighthouseClient {
         Ok(())
     }
 
+    async fn read_json<T: DeserializeOwned>(
+        response: Response,
+        max_bytes: u64,
+        operation: &str,
+    ) -> Result<T> {
+        Self::check_status(&response, operation)?;
+        let mut body = Vec::new();
+        response_reader(response, max_bytes)?
+            .read_to_end(&mut body)
+            .await
+            .with_context(|| format!("Reading Lighthouse {operation} response"))?;
+        serde_json::from_slice(&body)
+            .map_err(|_| anyhow::anyhow!("Invalid Lighthouse {operation} JSON"))
+    }
+
     async fn file_page(&self, last_key: &str) -> Result<FilePage> {
         let request = self
             .http
             .get(format!("{}/api/user/files_uploaded", self.base_url))
             .query(&[("lastKey", last_key)]);
         let response = Self::send(request, "list files").await?;
-        Self::check_status(&response, "list files")?;
-
-        let mut body = Vec::new();
-        response_reader(response, MAX_PAGE_BYTES)?
-            .read_to_end(&mut body)
-            .await
-            .context("Reading Lighthouse file page")?;
-        let page: FilePage = serde_json::from_slice(&body)
-            .map_err(|_| anyhow::anyhow!("Invalid Lighthouse file page JSON"))?;
+        let page: FilePage = Self::read_json(response, MAX_PAGE_BYTES, "list files").await?;
         ensure!(
             page.file_list.len() <= FILES_PER_PAGE,
             "Lighthouse file page exceeded the record limit"
         );
         Ok(page)
+    }
+
+    async fn pin_migration(&self, request_id: &str) -> Result<PinMigration> {
+        let id = Uuid::parse_str(request_id).context("Invalid Lighthouse migration ID")?;
+        // Lighthouse's files dashboard uses this endpoint to track CID migrations.
+        let request = self
+            .http
+            .get(format!(
+                "{}/api/lighthouse/migration_request_info",
+                self.base_url
+            ))
+            .query(&[("requestId", id.to_string())]);
+        let response = Self::send(request, "check pin migration").await?;
+        let [migration]: [PinMigration; 1] =
+            Self::read_json(response, MAX_PIN_RESPONSE_BYTES, "check pin migration").await?;
+        ensure!(
+            Uuid::parse_str(&migration.request_id).ok() == Some(id)
+                && Uuid::parse_str(&migration.file.id).is_ok()
+                && is_valid_cid(&migration.file.cid),
+            "Invalid Lighthouse pin migration record"
+        );
+        Ok(migration)
     }
 
     async fn scan_files<T>(
@@ -194,28 +273,51 @@ impl LighthouseClient {
             .await
     }
 
-    fn file_pin(&self, file: FileRecord) -> Result<PinResponse> {
-        let id = Uuid::parse_str(&file.id).context("Invalid Lighthouse file ID")?;
-        let size = match file.file_size_in_bytes {
-            Some(FileSize::Bytes(size)) => Some(size),
-            Some(FileSize::Text(size)) => size.parse().ok(),
-            None => None,
-        };
-        let metadata = file
+    async fn find_migrated_file(&self, file: &FileRecord) -> Result<Option<PinResponse>> {
+        let name = file
             .file_name
             .as_deref()
-            .and_then(|name| name.strip_prefix("nftbk-"))
-            .and_then(|id| Uuid::parse_str(id).ok())
+            .filter(|name| pin_id_from_name(name).is_some());
+        self.find_file(|candidate| {
+            candidate.cid == file.cid
+                && (candidate.id == file.id
+                    || name.is_some_and(|name| candidate.file_name.as_deref() == Some(name)))
+        })
+        .await
+    }
+
+    fn file_pin(&self, file: FileRecord) -> Result<PinResponse> {
+        let id = Uuid::parse_str(&file.id).context("Invalid Lighthouse file ID")?;
+        let size = file.size();
+        Ok(self.pin_response(
+            id.to_string(),
+            file.cid,
+            file.file_name.as_deref(),
+            PinResponseStatus::Pinned,
+            size,
+        ))
+    }
+
+    fn pin_response(
+        &self,
+        id: String,
+        cid: String,
+        name: Option<&str>,
+        status: PinResponseStatus,
+        size: Option<u64>,
+    ) -> PinResponse {
+        let metadata = name
+            .and_then(pin_id_from_name)
             .map(|id| Map::from_iter([(NFTBK_PIN_ID.into(), id.to_string().into())]));
-        Ok(PinResponse {
-            id: id.to_string(),
-            cid: file.cid,
-            status: PinResponseStatus::Pinned,
+        PinResponse {
+            id,
+            cid,
+            status,
             provider_type: self.provider_type().into(),
             provider_url: self.provider_url().into(),
             metadata,
             size,
-        })
+        }
     }
 }
 
@@ -237,12 +339,14 @@ impl IpfsPinningProvider for LighthouseClient {
             .and_then(|metadata| metadata.get(NFTBK_PIN_ID))
             .and_then(Value::as_str);
         let file_name = match pin_id {
-            Some(id) => format!("nftbk-{id}"),
-            None => request
-                .name
-                .clone()
-                .filter(|name| !name.is_empty())
-                .unwrap_or_else(|| format!("nftbk-{}", Uuid::new_v4())),
+            Some(id) => format!("{NFTBK_PIN_NAME_PREFIX}{id}"),
+            None => {
+                let id = Uuid::new_v4();
+                match request.name.as_deref().filter(|name| !name.is_empty()) {
+                    Some(name) => format!("{NFTBK_PIN_NAME_PREFIX}{id}-{name}"),
+                    None => format!("{NFTBK_PIN_NAME_PREFIX}{id}"),
+                }
+            }
         };
         let response = Self::send(
             self.http
@@ -254,23 +358,49 @@ impl IpfsPinningProvider for LighthouseClient {
             "pin CID",
         )
         .await?;
-        Self::check_status(&response, "pin CID")?;
-        drop(response);
-
-        // Lighthouse identifies pins by the UUID in the account's file list.
-        self.find_file(|file| {
-            file.cid == request.cid && file.file_name.as_deref() == Some(file_name.as_str())
-        })
-        .await?
-        .context("Lighthouse accepted the pin, but its file record is not visible")
+        let submission: PinSubmission =
+            Self::read_json(response, MAX_PIN_RESPONSE_BYTES, "pin CID").await?;
+        let migration_id =
+            Uuid::parse_str(&submission.request_id).context("Invalid Lighthouse migration ID")?;
+        Ok(self.pin_response(
+            format!("{MIGRATION_ID_PREFIX}{migration_id}"),
+            request.cid.clone(),
+            Some(&file_name),
+            PinResponseStatus::Queued,
+            None,
+        ))
     }
 
     async fn get_pin(&self, request_id: &str) -> Result<PinResponse> {
-        let id = Uuid::parse_str(request_id).context("Invalid Lighthouse file ID")?;
-        let id = id.to_string();
-        self.find_file(|file| file.id == id && is_valid_cid(&file.cid))
-            .await?
-            .context("Lighthouse pin was not found in the account file list")
+        let Some(migration_id) = request_id.strip_prefix(MIGRATION_ID_PREFIX) else {
+            let id = Uuid::parse_str(request_id).context("Invalid Lighthouse file ID")?;
+            let id = id.to_string();
+            return self
+                .find_file(|file| file.id == id && is_valid_cid(&file.cid))
+                .await?
+                .context("Lighthouse pin was not found in the account file list");
+        };
+
+        let migration = self.pin_migration(migration_id).await?;
+        let file = migration.file;
+        let status = match migration.status {
+            MigrationStatus::Queued => PinResponseStatus::Queued,
+            MigrationStatus::Failed => PinResponseStatus::Failed,
+            MigrationStatus::Completed | MigrationStatus::Processing => {
+                // Confirm the item belongs to this account before exposing its file UUID.
+                if let Some(pin) = self.find_migrated_file(&file).await? {
+                    return Ok(pin);
+                }
+                PinResponseStatus::Pinning
+            }
+        };
+        Ok(self.pin_response(
+            request_id.into(),
+            file.cid,
+            file.file_name.as_deref(),
+            status,
+            None,
+        ))
     }
 
     async fn list_pins(&self) -> Result<Vec<PinResponse>> {
@@ -287,13 +417,34 @@ impl IpfsPinningProvider for LighthouseClient {
 
     async fn find_pin(&self, cid: &str, pin_id: &str) -> Result<Option<PinResponse>> {
         ensure!(is_valid_cid(cid), "Invalid CID for Lighthouse pin lookup");
-        let name = format!("nftbk-{pin_id}");
-        self.find_file(|file| file.cid == cid && file.file_name.as_deref() == Some(name.as_str()))
-            .await
+        let pin_id = Uuid::parse_str(pin_id).context("Invalid nftbk pin ID")?;
+        self.find_file(|file| {
+            file.cid == cid && file.file_name.as_deref().and_then(pin_id_from_name) == Some(pin_id)
+        })
+        .await
     }
 
     async fn delete_pin(&self, request_id: &str) -> Result<()> {
-        let id = Uuid::parse_str(request_id).context("Invalid Lighthouse file ID")?;
+        let file_id = if let Some(migration_id) = request_id.strip_prefix(MIGRATION_ID_PREFIX) {
+            let migration = self.pin_migration(migration_id).await?;
+            if matches!(migration.status, MigrationStatus::Queued) {
+                bail!("Lighthouse pin is still being processed");
+            }
+            match self.find_migrated_file(&migration.file).await? {
+                Some(pin) => pin.id,
+                None if matches!(
+                    migration.status,
+                    MigrationStatus::Completed | MigrationStatus::Failed
+                ) =>
+                {
+                    return Ok(());
+                }
+                None => bail!("Lighthouse pin is still being processed"),
+            }
+        } else {
+            request_id.to_owned()
+        };
+        let id = Uuid::parse_str(&file_id).context("Invalid Lighthouse file ID")?;
         let request = self
             .http
             .delete(format!("{}/api/user/delete_file", self.base_url))
@@ -322,8 +473,11 @@ mod test_support {
         "bafkreidivzimqfqtoqxkrpge6bjyhlvxqs3rhe73owtmdulaxr5do5in7u";
     pub(super) const LOCAL_ID: &str = "2db13f76-c09c-4012-aa1c-98f9f05558f0";
     pub(super) const FILE_ID: &str = "b5f60ba0-b708-41a3-b0f2-5c808ce63b48";
+    pub(super) const MIGRATION_ID: &str = "3bcc8405-df83-4afe-8119-f020233eefa5";
+    pub(super) const MIGRATION_ITEM_ID: &str = "62b4b39a-d074-4542-9b71-6019f8304fb0";
     pub(super) const LIST_PATH: &str = "/api/user/files_uploaded";
     pub(super) const PIN_PATH: &str = "/api/lighthouse/pin";
+    pub(super) const MIGRATION_PATH: &str = "/api/lighthouse/migration_request_info";
     pub(super) const DELETE_PATH: &str = "/api/user/delete_file";
 
     pub(super) fn client(server: &MockServer) -> LighthouseClient {
@@ -332,6 +486,20 @@ mod test_support {
 
     pub(super) fn file(id: &str, cid: &str, name: &str, size: Value) -> Value {
         json!({ "id": id, "cid": cid, "fileName": name, "fileSizeInBytes": size })
+    }
+
+    pub(super) fn migration(name: &str, status: &str) -> Mock {
+        Mock::given(method("GET"))
+            .and(path(MIGRATION_PATH))
+            .and(query_param("requestId", MIGRATION_ID))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+                "id": MIGRATION_ITEM_ID,
+                "cid": CID,
+                "fileName": name,
+                "fileSizeInBytes": 0,
+                "requestID": MIGRATION_ID,
+                "cidStatus": status,
+            }])))
     }
 }
 
@@ -367,7 +535,7 @@ mod create_pin_tests {
     use super::{test_support::*, *};
 
     #[tokio::test]
-    async fn submits_cid_and_recovers_the_account_file_id_by_correlation_name() {
+    async fn submits_cid_with_the_correlation_name_and_returns_the_queued_request() {
         let server = MockServer::start().await;
         let name = format!("nftbk-{LOCAL_ID}");
         let auth = format!("Bearer {API_KEY}");
@@ -376,21 +544,9 @@ mod create_pin_tests {
             .and(header("authorization", auth.as_str()))
             .and(header("user-agent", USER_AGENT))
             .and(body_json(json!({ "cid": CID, "fileName": name })))
-            .respond_with(ResponseTemplate::new(200))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path(LIST_PATH))
-            .and(query_param("lastKey", "null"))
-            .and(header("authorization", auth.as_str()))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "fileList": [
-                    file("3bcc8405-df83-4afe-8119-f020233eefa5", CID, "existing", json!(100)),
-                    file(FILE_ID, CID, &name, json!("123")),
-                ],
-                "totalFiles": 2,
-            })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"requestID": MIGRATION_ID})),
+            )
             .expect(1)
             .mount(&server)
             .await;
@@ -404,13 +560,14 @@ mod create_pin_tests {
             .await
             .unwrap();
 
-        assert_eq!(pin.id, FILE_ID);
+        assert_eq!(pin.id, format!("{MIGRATION_ID_PREFIX}{MIGRATION_ID}"));
         assert_eq!(pin.cid, CID);
-        assert_eq!(pin.status, PinResponseStatus::Pinned);
+        assert_eq!(pin.status, PinResponseStatus::Queued);
         assert_eq!(pin.provider_type, "lighthouse");
         assert_eq!(pin.provider_url, server.uri());
-        assert_eq!(pin.size, Some(123));
+        assert_eq!(pin.size, None);
         assert_eq!(pin.metadata.unwrap()[NFTBK_PIN_ID], LOCAL_ID);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -418,9 +575,6 @@ mod create_pin_tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path(PIN_PATH))
-            .and(body_json(
-                json!({ "cid": CID, "fileName": "metadata.json" }),
-            ))
             .respond_with(ResponseTemplate::new(429).set_body_string(API_KEY))
             .expect(1)
             .mount(&server)
@@ -436,24 +590,21 @@ mod create_pin_tests {
             .unwrap_err();
         assert!(error.to_string().contains("429"));
         assert!(!format!("{error:?}").contains(API_KEY));
-        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["cid"], CID);
+        let name = body["fileName"].as_str().unwrap();
+        assert!(name.ends_with("-metadata.json"));
+        assert!(pin_id_from_name(name).is_some());
     }
 
     #[tokio::test]
-    async fn does_not_claim_success_without_the_matching_account_record() {
+    async fn rejects_an_invalid_migration_id_without_echoing_it() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path(PIN_PATH))
-            .respond_with(ResponseTemplate::new(202))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path(LIST_PATH))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "fileList": [file(FILE_ID, CID, "an-older-pin", json!(123))],
-                "totalFiles": 1,
-            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"requestID": API_KEY})))
             .expect(1)
             .mount(&server)
             .await;
@@ -466,10 +617,8 @@ mod create_pin_tests {
             })
             .await
             .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Lighthouse accepted the pin, but its file record is not visible"
-        );
+        assert_eq!(error.to_string(), "Invalid Lighthouse migration ID");
+        assert!(!format!("{error:?}").contains(API_KEY));
     }
 }
 
@@ -496,6 +645,71 @@ mod get_pin_tests {
         let pin = client.get_pin(FILE_ID).await.unwrap();
         assert_eq!((pin.cid.as_str(), pin.size), (CID, Some(42)));
         assert!(client.get_pin(LOCAL_ID).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn observes_queued_migration_then_requires_the_matching_account_file() {
+        let server = MockServer::start().await;
+        let name = format!("nftbk-{LOCAL_ID}");
+        migration(&name, "queued")
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        migration(&name, "completed").expect(2).mount(&server).await;
+        Mock::given(method("GET"))
+            .and(path(LIST_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "fileList": [file(LOCAL_ID, CID, "an-older-pin", json!(100))],
+            })))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(LIST_PATH))
+            .and(header(
+                "authorization",
+                format!("Bearer {API_KEY}").as_str(),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "fileList": [
+                    file(MIGRATION_ITEM_ID, OTHER_CID, &name, json!(100)),
+                    file(LOCAL_ID, CID, "an-older-pin", json!(100)),
+                    file(FILE_ID, CID, &name, json!("123")),
+                ],
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = client(&server);
+        let request_id = format!("{MIGRATION_ID_PREFIX}{MIGRATION_ID}");
+        let queued = client.get_pin(&request_id).await.unwrap();
+        assert_eq!(queued.id, request_id);
+        assert_eq!(queued.cid, CID);
+        assert_eq!(queued.status, PinResponseStatus::Queued);
+
+        let pending = client.get_pin(&request_id).await.unwrap();
+        assert_eq!(pending.status, PinResponseStatus::Pinning);
+        assert_eq!(pending.id, request_id);
+
+        let pinned = client.get_pin(&request_id).await.unwrap();
+        assert_eq!(pinned.id, FILE_ID);
+        assert_eq!(pinned.status, PinResponseStatus::Pinned);
+        assert_eq!(pinned.size, Some(123));
+    }
+
+    #[tokio::test]
+    async fn reports_failed_migration_without_listing_account_files() {
+        let server = MockServer::start().await;
+        migration("file", "failed").expect(1).mount(&server).await;
+        let pin = client(&server)
+            .get_pin(&format!("{MIGRATION_ID_PREFIX}{MIGRATION_ID}"))
+            .await
+            .unwrap();
+        assert_eq!(pin.status, PinResponseStatus::Failed);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 }
 
@@ -590,7 +804,7 @@ mod find_pin_tests {
             .and(path(LIST_PATH))
             .and(query_param("lastKey", cursor))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "fileList": [file(FILE_ID, CID, &name, Value::Null)],
+                "fileList": [file(FILE_ID, CID, &format!("{name}-metadata.json"), Value::Null)],
                 "lastKey": FILE_ID,
             })))
             .expect(1)
@@ -626,6 +840,8 @@ mod find_pin_tests {
 
 #[cfg(test)]
 mod delete_pin_tests {
+    use serde_json::json;
+
     use super::{test_support::*, *};
 
     #[tokio::test]
@@ -654,5 +870,52 @@ mod delete_pin_tests {
         client.delete_pin(FILE_ID).await.unwrap();
         assert!(client.delete_pin(CID).await.is_err());
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn rejects_queued_deletion_then_removes_only_the_completed_migration_file() {
+        let server = MockServer::start().await;
+        let name = format!("nftbk-{LOCAL_ID}");
+        migration(&name, "queued")
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        migration(&name, "completed").expect(2).mount(&server).await;
+        Mock::given(method("GET"))
+            .and(path(LIST_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "fileList": [
+                    file(MIGRATION_ITEM_ID, OTHER_CID, &name, json!(100)),
+                    file(FILE_ID, CID, &name, json!(123)),
+                ],
+            })))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path(DELETE_PATH))
+            .and(query_param("id", FILE_ID))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(LIST_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "fileList": [file(MIGRATION_ITEM_ID, OTHER_CID, &name, json!(100))],
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = client(&server);
+        let request_id = format!("{MIGRATION_ID_PREFIX}{MIGRATION_ID}");
+        let error = client.delete_pin(&request_id).await.unwrap_err();
+        assert!(error.to_string().contains("still being processed"));
+        client.delete_pin(&request_id).await.unwrap();
+        client.delete_pin(&request_id).await.unwrap();
+        assert_eq!(server.received_requests().await.unwrap().len(), 6);
     }
 }
