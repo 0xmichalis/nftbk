@@ -33,25 +33,6 @@ to a list of `contract_address:token_id` strings:
 "tezos:NetXdQprcVkpaWU" = ["KT1DmEFfeqEC3nEx6bpWKqjNY8FF8RFrR3Gc:28"]
 ```
 
-### Import a Gallery collection
-
-If you have a [Gallery](https://gallery.so) account, you can generate a token
-configuration with
-[extract_gallery_tokens.py](../scripts/extract_gallery_tokens.py).
-The script requires Python 3 and the `requests` package.
-
-Find your username and gallery ID in the gallery URL. For example,
-`https://gallery.so/michalis/galleries/2RgusW2IT1qkSPKE15S2xTnArN4` has username
-`michalis` and gallery ID `2RgusW2IT1qkSPKE15S2xTnArN4`.
-
-```sh
-GALLERY_ID=2RgusW2IT1qkSPKE15S2xTnArN4 \
-USERNAME=michalis \
-    python3 scripts/extract_gallery_tokens.py > config_tokens.toml
-```
-
-Review the generated token selection before running a backup.
-
 ## JWT authentication
 
 The server supports multiple JWT credential sets in `[[jwt]]` sections.

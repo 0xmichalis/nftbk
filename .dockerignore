@@ -5,7 +5,6 @@
 .cursor/
 
 # Common files/directories to ignore
-scripts/
 target/
 .dockerignore
 .git/

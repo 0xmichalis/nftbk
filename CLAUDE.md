@@ -53,6 +53,3 @@ output. Start from the `.example` files.
 * Keep existing comments unless your change made them wrong. Don't leave a
   comment where you deleted code.
 * Rate your confidence in a proposed solution 1-10.
-
-Rust conventions load from `.claude/rules/rust.md` when you touch a `.rs`
-file.
