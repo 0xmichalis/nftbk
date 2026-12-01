@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet, hash_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
@@ -422,13 +422,18 @@ pub async fn quote(state: &AppState, claim: &Claim) -> Result<()> {
                     continue;
                 }
                 let uri = asset.source_uri.as_deref().context("Asset URI missing")?;
-                asset.size_bytes = Some(client.head_content_length(uri).await?);
+                asset.size_bytes = Some(client.estimate_content_size(uri).await?);
             }
         }
         plan.push(item);
     }
     let pricing = state.x402_config.as_ref().context("Pricing is disabled")?;
-    let (amount, bytes) = estimate_price(&pricing.pricing, specification, &plan)?;
+    let pins = if specification.outputs.contains(&OutputRequest::Ipfs) {
+        pin_sizes(&client, &plan).await?
+    } else {
+        BTreeMap::new()
+    };
+    let (amount, bytes) = estimate_price(&pricing.pricing, specification, &plan, &pins)?;
     state
         .db
         .progress(
@@ -444,11 +449,28 @@ pub async fn quote(state: &AppState, claim: &Claim) -> Result<()> {
     Ok(())
 }
 
+/// Size of each root CID the plan would pin. A pin holds everything under the
+/// root, so an asset addressing one file of a directory pins the directory.
+async fn pin_sizes(client: &HttpClient, plan: &[Item]) -> Result<BTreeMap<String, u64>> {
+    let mut sizes = BTreeMap::new();
+    for asset in plan.iter().flat_map(|i| &i.assets) {
+        if let Some(cid) = &asset.cid
+            && !sizes.contains_key(cid)
+        {
+            let root = format!("ipfs://{cid}");
+            sizes.insert(cid.clone(), client.estimate_content_size(&root).await?);
+        }
+    }
+    Ok(sizes)
+}
+
 pub fn estimate_price(
     pricing: &crate::server::x402::PricingConfig,
     specification: &Specification,
     plan: &[Item],
+    pin_sizes: &BTreeMap<String, u64>,
 ) -> Result<(u64, u64)> {
+    let pinning = specification.outputs.contains(&OutputRequest::Ipfs);
     let mut archive_bytes = 0u64;
     let mut pin_bytes = 0u64;
     let mut seen_archive = BTreeSet::new();
@@ -463,9 +485,11 @@ pub fn estimate_price(
         if seen_archive.insert(key) {
             archive_bytes = archive_bytes.checked_add(size).context("Size overflow")?;
         }
-        if let Some(cid) = &asset.cid
+        if pinning
+            && let Some(cid) = &asset.cid
             && seen_pins.insert(cid)
         {
+            let size = *pin_sizes.get(cid).context("Pin size is unavailable")?;
             pin_bytes = pin_bytes.checked_add(size).context("Size overflow")?;
         }
     }
@@ -689,7 +713,7 @@ mod estimate_price_tests {
             id: String::new(),
             item_id: String::new(),
             role: "content".into(),
-            source_uri: Some("ipfs://cid".into()),
+            source_uri: Some("ipfs://cid/file".into()),
             filename: None,
             fallback_filename: None,
             observed_at: None,
@@ -700,17 +724,89 @@ mod estimate_price_tests {
             state: State::Queued,
             error: None,
         });
+        // The pin is charged for the whole root CID, not the 1024 byte file.
+        let pins = BTreeMap::from([("cid".to_string(), 4096)]);
         assert_eq!(
-            estimate_price(&pricing, &specification, &[item.clone()]).unwrap(),
-            (2, 1024)
+            estimate_price(&pricing, &specification, &[item.clone()], &pins).unwrap(),
+            (8, 4096)
+        );
+        let error = estimate_price(&pricing, &specification, &[item.clone()], &BTreeMap::new());
+        assert_eq!(error.unwrap_err().to_string(), "Pin size is unavailable");
+        let mut shared = item.clone();
+        shared.assets.push(shared.assets[1].clone());
+        shared.assets[2].source_uri = Some("ipfs://cid/other".into());
+        assert_eq!(
+            estimate_price(&pricing, &specification, &[shared], &pins).unwrap(),
+            (8, 4096)
         );
         specification.outputs.push(OutputRequest::Archive {
             format: ArchiveFormat::Zip,
             retention_days: Some(3),
         });
         assert_eq!(
-            estimate_price(&pricing, &specification, &[item]).unwrap(),
-            (1_000_003, 1024 * 1024 * 1024 + 1024)
+            estimate_price(&pricing, &specification, &[item.clone()], &pins).unwrap(),
+            (1_000_009, 1024 * 1024 * 1024 + 1024)
+        );
+        specification.outputs.remove(0);
+        assert_eq!(
+            estimate_price(&pricing, &specification, &[item], &BTreeMap::new()).unwrap(),
+            (1_000_001, 1024 * 1024 * 1024 + 1024)
+        );
+    }
+}
+
+#[cfg(test)]
+mod pin_sizes_tests {
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+    use crate::ipfs::config::IpfsGatewayType;
+
+    // IKB Cachet de Garantie links each 15 MB image as a file inside one
+    // directory, and pinning that link pins the directory's 1.5 GB.
+    #[tokio::test]
+    async fn sizes_the_whole_ikb_directory_for_tokens_linking_files_inside_it() {
+        const DIRECTORY: &str = "QmXSSmNpkRLhWmDEQEZoLqyfg5zzvEriAvsbDyc6iLcgac";
+        let block = include_bytes!("../../tests/fixtures/ikb_image_directory.dagpb");
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/ipfs/{DIRECTORY}")))
+            .and(query_param("format", "raw"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(&block[..], "application/vnd.ipld.raw"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = HttpClient::new().with_gateways(vec![(server.uri(), IpfsGatewayType::Path)]);
+        let nft = Nft {
+            chain_id: "eip155:1".into(),
+            contract_address: "0x80f1ed6a1ac694317dc5719db099a440627d1ea7".into(),
+            token_id: "0".into(),
+        };
+        let mut item = new_item("", nft);
+        for edition in 0..2 {
+            let uri = format!("https://ipfs.io/ipfs/{DIRECTORY}/{edition}.png");
+            item.assets.push(Asset {
+                id: String::new(),
+                item_id: String::new(),
+                role: "image".into(),
+                cid: extract_ipfs_cid(&uri),
+                source_uri: Some(uri),
+                filename: None,
+                fallback_filename: None,
+                observed_at: None,
+                path: String::new(),
+                sha256: None,
+                size_bytes: Some(15_179_310),
+                state: State::Queued,
+                error: None,
+            });
+        }
+        assert_eq!(
+            pin_sizes(&client, &[item]).await.unwrap(),
+            BTreeMap::from([(DIRECTORY.to_string(), 1_533_057_445)])
         );
     }
 }

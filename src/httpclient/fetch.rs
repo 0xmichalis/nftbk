@@ -10,7 +10,11 @@ use super::HttpClient;
 
 /// Bearer token of the gateway that `url` points at, if it is one of the
 /// configured gateways and has a resolvable token.
-fn bearer_token_for(url: &str, gateways: &[IpfsGatewayConfig], env: &dyn Env) -> Option<String> {
+pub(super) fn bearer_token_for(
+    url: &str,
+    gateways: &[IpfsGatewayConfig],
+    env: &dyn Env,
+) -> Option<String> {
     generate_url_for_gateways(url, gateways, env)?
         .into_iter()
         .find(|gw| gw.url == url)

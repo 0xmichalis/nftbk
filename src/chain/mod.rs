@@ -563,11 +563,11 @@ where
 }
 
 /// Estimate combined metadata and content size for the provided tokens without
-/// downloading full assets. Uses HEAD requests through the chain processor's
-/// HTTP client and supports chain-specific extra URIs supplied via
+/// downloading full assets. Uses HTTP headers or UnixFS metadata and
+/// supports chain-specific extra URIs supplied via
 /// `get_extra_content_uri`.
 ///
-/// * `processor` – chain processor capable of fetching metadata and HEAD sizes.
+/// * `processor` – chain processor capable of resolving metadata and content sizes.
 /// * `tokens` – collection of contract token identifiers to inspect.
 /// * `config` – process management config to honor shutdown signals.
 /// * `get_extra_content_uri` – callback that returns an additional content URI
@@ -631,14 +631,14 @@ where
         let mut seen_urls = HashSet::new();
         for (url, _) in C::collect_urls(&metadata) {
             if seen_urls.insert(url.clone()) {
-                let size = match processor.http_client().head_content_length(&url).await {
+                let size = match processor.http_client().estimate_content_size(&url).await {
                     Ok(size) => size,
                     Err(err) => {
                         warn!(
                             token = %token,
                             url = %redact_urls(&url),
                             error = %redact_urls(&err.to_string()),
-                            "Failed to HEAD content during size estimation; skipping URL"
+                            "Failed to estimate content size during size estimation; skipping URL"
                         );
                         continue;
                     }
@@ -653,14 +653,18 @@ where
             && !extra_uri.is_empty()
             && seen_urls.insert(extra_uri.to_string())
         {
-            let size = match processor.http_client().head_content_length(extra_uri).await {
+            let size = match processor
+                .http_client()
+                .estimate_content_size(extra_uri)
+                .await
+            {
                 Ok(size) => size,
                 Err(err) => {
                     warn!(
                         token = %token,
                         url = %redact_urls(extra_uri),
                         error = %redact_urls(&err.to_string()),
-                        "Failed to HEAD extra content during size estimation; skipping URL"
+                        "Failed to estimate extra content size during size estimation; skipping URL"
                     );
                     continue;
                 }
@@ -2266,8 +2270,8 @@ mod size_nfts_tests {
         let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
 
         assert_eq!(size, expected_size);
-        assert!(logs.contains("Failed to HEAD content"));
-        assert!(logs.contains("Failed to HEAD extra content"));
+        assert!(logs.contains("Failed to estimate content size"));
+        assert!(logs.contains("Failed to estimate extra content size"));
         assert!(!logs.contains("not-a-real-key"));
         assert!(!logs.contains("http://"));
     }
