@@ -19,7 +19,7 @@ pub(super) fn data_url_bytes(url: &str, limit: u64) -> anyhow::Result<Vec<u8>> {
     Ok(content)
 }
 
-pub(super) fn response_reader(
+pub(crate) fn response_reader(
     response: reqwest::Response,
     limit: u64,
 ) -> anyhow::Result<impl AsyncBufRead + Unpin> {

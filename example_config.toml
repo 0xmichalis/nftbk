@@ -74,3 +74,9 @@ bearer_token_env = "FILEBASE_TOKEN"
 #type = "pinning-service"
 #base_url = "https://my-ipfs-service.example.com"
 #bearer_token_env = "PINNING_SERVICE_BACKUP_TOKEN"
+
+# Example 4: Lighthouse
+# [[ipfs_pinning_provider]]
+# type = "lighthouse"
+# base_url = "https://api.lighthouse.storage"
+# bearer_token_env = "LIGHTHOUSE_API_KEY"

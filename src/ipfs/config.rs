@@ -1,9 +1,12 @@
+use std::fmt;
+
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
 use super::provider::IpfsPinningProvider;
-use super::{IpfsPinningClient, PinataClient};
-use crate::envvar::Env;
+use super::{IpfsPinningClient, LighthouseClient, PinataClient};
+use crate::envvar::{Env, ProcessEnv};
+use crate::errors::endpoint_host;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum IpfsGatewayType {
@@ -58,7 +61,7 @@ pub fn prioritize_authenticated(
 }
 
 /// Configuration for a single IPFS pinning provider
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum IpfsPinningConfig {
     #[serde(rename = "pinning-service")]
@@ -74,6 +77,20 @@ pub enum IpfsPinningConfig {
         #[serde(default)]
         bearer_token_env: Option<String>,
     },
+    Lighthouse {
+        base_url: String,
+        /// Name of environment variable containing the API key
+        bearer_token_env: String,
+    },
+}
+
+impl fmt::Debug for IpfsPinningConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IpfsPinningConfig")
+            .field("provider_type", &self.provider_type())
+            .field("host", &endpoint_host(self.base_url()))
+            .finish_non_exhaustive()
+    }
 }
 
 impl IpfsPinningConfig {
@@ -82,50 +99,137 @@ impl IpfsPinningConfig {
         match self {
             IpfsPinningConfig::IpfsPinningService { .. } => "pinning-service",
             IpfsPinningConfig::Pinata { .. } => "pinata",
+            IpfsPinningConfig::Lighthouse { .. } => "lighthouse",
         }
     }
 
     /// Get the base URL for this provider
     pub fn base_url(&self) -> &str {
         match self {
-            IpfsPinningConfig::IpfsPinningService { base_url, .. } => base_url,
-            IpfsPinningConfig::Pinata { base_url, .. } => base_url,
+            IpfsPinningConfig::IpfsPinningService { base_url, .. }
+            | IpfsPinningConfig::Pinata { base_url, .. }
+            | IpfsPinningConfig::Lighthouse { base_url, .. } => base_url,
+        }
+    }
+
+    pub(crate) fn bearer_token_env(&self) -> Option<&str> {
+        match self {
+            IpfsPinningConfig::IpfsPinningService {
+                bearer_token_env, ..
+            }
+            | IpfsPinningConfig::Pinata {
+                bearer_token_env, ..
+            } => bearer_token_env.as_deref(),
+            IpfsPinningConfig::Lighthouse {
+                bearer_token_env, ..
+            } => Some(bearer_token_env),
         }
     }
 
     /// Create a provider instance from this configuration
     /// Returns an error if a referenced environment variable is not set
     pub fn create_provider(&self) -> Result<Box<dyn IpfsPinningProvider>> {
+        self.create_provider_with_env(&ProcessEnv)
+    }
+
+    fn create_provider_with_env(&self, env: &dyn Env) -> Result<Box<dyn IpfsPinningProvider>> {
+        let token = self
+            .bearer_token_env()
+            .map(|name| {
+                env.var(name).map_err(|error| {
+                    let problem = match error {
+                        std::env::VarError::NotPresent => "is not set",
+                        std::env::VarError::NotUnicode(_) => "is not valid UTF-8",
+                    };
+                    anyhow::anyhow!(
+                        "Environment variable '{name}' {problem} for IPFS provider token"
+                    )
+                })
+            })
+            .transpose()?;
+
         match self {
-            IpfsPinningConfig::IpfsPinningService {
-                base_url,
-                bearer_token_env,
-            } => {
-                let token = Self::resolve_token(bearer_token_env)?;
+            IpfsPinningConfig::IpfsPinningService { base_url, .. } => {
                 Ok(Box::new(IpfsPinningClient::new(base_url.clone(), token)))
             }
-            IpfsPinningConfig::Pinata {
-                base_url,
-                bearer_token_env,
-            } => {
-                let token = Self::resolve_token(bearer_token_env)?
-                    .context("Pinata requires a bearer token")?;
+            IpfsPinningConfig::Pinata { base_url, .. } => {
+                let token = token.context("Pinata requires a bearer token")?;
                 Ok(Box::new(PinataClient::new(base_url.clone(), token)))
+            }
+            IpfsPinningConfig::Lighthouse { base_url, .. } => {
+                let token = token.context("Lighthouse requires an API key")?;
+                Ok(Box::new(LighthouseClient::new(base_url, &token)?))
             }
         }
     }
+}
 
-    /// Resolve the token from environment variable (if specified) or use the direct value
-    fn resolve_token(env_var_name: &Option<String>) -> Result<Option<String>> {
-        if env_var_name.is_none() {
-            Ok(None)
-        } else {
-            let env_name = env_var_name.as_ref().unwrap();
-            let token = std::env::var(env_name).with_context(|| {
-                format!("Environment variable '{env_name}' not set for IPFS provider token",)
-            })?;
-            Ok(Some(token))
+#[cfg(test)]
+mod create_provider_tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    #[test]
+    fn builds_lighthouse_from_toml_and_the_referenced_environment_variable() {
+        let config: IpfsPinningConfig = toml::from_str(
+            r#"
+type = "lighthouse"
+base_url = "https://api.lighthouse.storage"
+bearer_token_env = "LIGHTHOUSE_API_KEY"
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.provider_type(), "lighthouse");
+        assert_eq!(config.bearer_token_env(), Some("LIGHTHOUSE_API_KEY"));
+        let vars = HashMap::from([("LIGHTHOUSE_API_KEY", "lighthouse-sentinel-secret")]);
+        let provider = config.create_provider_with_env(&vars).unwrap();
+        assert_eq!(provider.provider_type(), config.provider_type());
+        assert_eq!(provider.provider_url(), config.base_url());
+
+        let error = match config.create_provider_with_env(&HashMap::new()) {
+            Ok(_) => panic!("Lighthouse provider requires a key"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("LIGHTHOUSE_API_KEY"));
+    }
+
+    #[test]
+    fn debug_output_excludes_credentials_embedded_in_the_provider_url() {
+        let config = IpfsPinningConfig::Lighthouse {
+            base_url: "https://api.lighthouse.storage/lighthouse-sentinel-secret".into(),
+            bearer_token_env: "LIGHTHOUSE_API_KEY".into(),
+        };
+        let debug = format!("{config:?}");
+        assert!(debug.contains("api.lighthouse.storage"));
+        assert!(!debug.contains("lighthouse-sentinel-secret"));
+    }
+
+    #[test]
+    fn omits_invalid_environment_values_from_error_sources() {
+        struct InvalidKey;
+
+        impl Env for InvalidKey {
+            fn var(&self, _: &str) -> Result<String, std::env::VarError> {
+                Err(std::env::VarError::NotUnicode(
+                    "lighthouse-sentinel-secret".into(),
+                ))
+            }
         }
+
+        let config = IpfsPinningConfig::Lighthouse {
+            base_url: "https://api.lighthouse.storage".into(),
+            bearer_token_env: "LIGHTHOUSE_API_KEY".into(),
+        };
+        let error = match config.create_provider_with_env(&InvalidKey) {
+            Ok(_) => panic!("Lighthouse API key must be UTF-8"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "Environment variable 'LIGHTHOUSE_API_KEY' is not valid UTF-8 for IPFS provider token"
+        );
+        assert!(!format!("{error:?}").contains("lighthouse-sentinel-secret"));
     }
 }
 

@@ -95,24 +95,14 @@ pub async fn run_server(config: ServerConfig) -> anyhow::Result<()> {
     }
     let mut providers = ProviderMap::new();
     for provider in &config.ipfs_pinning_configs {
-        let (reference, key) = match provider {
-            IpfsPinningConfig::IpfsPinningService {
-                base_url,
-                bearer_token_env,
-            }
-            | IpfsPinningConfig::Pinata {
-                base_url,
-                bearer_token_env,
-            } => (
-                bearer_token_env.as_deref(),
-                format!(
-                    "{}\0{}\0{}",
-                    provider.provider_type(),
-                    base_url,
-                    bearer_token_env.as_deref().unwrap_or("")
-                ),
-            ),
-        };
+        let client = provider.create_provider()?;
+        let reference = provider.bearer_token_env();
+        let key = format!(
+            "{}\0{}\0{}",
+            provider.provider_type(),
+            provider.base_url(),
+            reference.unwrap_or("")
+        );
         let identity = format!("{:x}", Sha256::digest(key.as_bytes()));
         let unique_url = config
             .ipfs_pinning_configs
@@ -131,7 +121,7 @@ pub async fn run_server(config: ServerConfig) -> anyhow::Result<()> {
                 unique_url,
             )
             .await?;
-        providers.insert(id, Arc::from(provider.create_provider()?));
+        providers.insert(id, Arc::from(client));
     }
     let download_key: [u8; 32] = db
         .signing_key()

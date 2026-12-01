@@ -6,6 +6,7 @@ use serde::Deserialize;
 use tracing::{error, info};
 
 use crate::envvar::Env;
+use crate::errors::endpoint_host;
 use crate::ipfs::IpfsPinningConfig;
 use crate::server::auth::jwt::JwtCredential;
 use crate::server::x402::{X402Config, X402ConfigRaw};
@@ -149,9 +150,9 @@ pub fn load_and_validate_config(config_path: &str, env: &dyn Env) -> Result<Conf
         );
         for config in &ipfs_pinning_configs {
             info!(
-                "  - type: {}, base_url: {}",
+                "  - type: {}, host: {}",
                 config.provider_type(),
-                config.base_url()
+                endpoint_host(config.base_url())
             );
         }
     }
@@ -462,6 +463,11 @@ bearer_token_env = "PINATA_TOKEN"
 type = "pinning-service"
 base_url = "https://api.filebase.io/v1/ipfs"
 bearer_token_env = "FILEBASE_TOKEN"
+
+[[ipfs_pinning_provider]]
+type = "lighthouse"
+base_url = "https://api.lighthouse.storage"
+bearer_token_env = "LIGHTHOUSE_API_KEY"
 "#;
             let temp_file = create_temp_config(config_content);
 
@@ -470,7 +476,14 @@ bearer_token_env = "FILEBASE_TOKEN"
             assert!(result.is_ok());
 
             let config = result.unwrap();
-            assert_eq!(config.ipfs_pinning_configs.len(), 2);
+            assert_eq!(
+                config
+                    .ipfs_pinning_configs
+                    .iter()
+                    .map(IpfsPinningConfig::provider_type)
+                    .collect::<Vec<_>>(),
+                ["pinata", "pinning-service", "lighthouse"]
+            );
         }
 
         #[test]

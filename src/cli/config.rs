@@ -252,6 +252,11 @@ ethereum = "${MISSING_VAR}"
 type = "pinata"
 base_url = "https://api.pinata.cloud"
 bearer_token_env = "PINATA_TOKEN"
+
+[[ipfs_pinning_provider]]
+type = "lighthouse"
+base_url = "https://api.lighthouse.storage"
+bearer_token_env = "LIGHTHOUSE_API_KEY"
 "#;
             std::fs::write(temp_file.path(), config_content).unwrap();
 
@@ -260,7 +265,13 @@ bearer_token_env = "PINATA_TOKEN"
             assert!(result.is_ok());
 
             let configs = result.unwrap();
-            assert_eq!(configs.len(), 1);
+            assert_eq!(
+                configs
+                    .iter()
+                    .map(IpfsPinningConfig::provider_type)
+                    .collect::<Vec<_>>(),
+                ["pinata", "lighthouse"]
+            );
         }
 
         #[test]

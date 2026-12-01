@@ -128,10 +128,10 @@ intermediate states between checks may be skipped.
 
 ## IPFS pinning
 
-Content can be pinned through multiple providers. Both the
-[IPFS Pinning Service API](https://ipfs.github.io/pinning-services-api-spec/)
-and the [Pinata API](https://docs.pinata.cloud/api-reference/introduction)
-are supported.
+Content can be pinned through multiple providers. nftbk supports the
+[IPFS Pinning Service API](https://ipfs.github.io/pinning-services-api-spec/),
+the [Pinata API](https://docs.pinata.cloud/api-reference/introduction), and
+the [Lighthouse API](https://docs.lighthouse.storage/how-to/pin-cid).
 
 For Filebase settings, see [example_config.toml](../example_config.toml).
 
@@ -142,6 +142,23 @@ type = "pinata"
 base_url = "https://api.pinata.cloud"
 bearer_token_env = "PINATA_TOKEN"
 ```
+
+To pin with Lighthouse, reference your Lighthouse API key in the environment.
+
+```toml
+[[ipfs_pinning_provider]]
+type = "lighthouse"
+base_url = "https://api.lighthouse.storage"
+bearer_token_env = "LIGHTHOUSE_API_KEY"
+```
+
+Lighthouse queues CID pins for migration. nftbk tracks the migration request
+and uses a unique file name to identify the resulting account file for status
+checks and deletion.
+
+Lighthouse file lookups search the account file list and stop at the first
+match. A scan returns an error if it needs more than 100 pages of up to 2,000
+files each or takes longer than 60 seconds.
 
 Set the referenced token variables in your environment or `.env`. To enable
 pinning in the CLI, pass `--pin-on-ipfs true` to `create` or `server create`.

@@ -31,6 +31,8 @@ mod limits;
 pub mod retry;
 pub mod stream;
 
+pub(crate) use limits::response_reader;
+
 #[derive(Clone)]
 pub struct HttpClient {
     pub(crate) ipfs_gateways: Vec<IpfsGatewayConfig>,
