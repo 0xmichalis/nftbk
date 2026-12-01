@@ -87,7 +87,12 @@ struct PinMigration {
 #[serde(rename_all = "lowercase")]
 enum MigrationStatus {
     Queued,
-    #[serde(alias = "complete", alias = "success", alias = "done")]
+    #[serde(
+        alias = "pinned",
+        alias = "complete",
+        alias = "success",
+        alias = "done"
+    )]
     Completed,
     #[serde(alias = "error", alias = "rejected")]
     Failed,
@@ -656,7 +661,7 @@ mod get_pin_tests {
             .expect(1)
             .mount(&server)
             .await;
-        migration(&name, "completed").expect(2).mount(&server).await;
+        migration(&name, "pinned").expect(2).mount(&server).await;
         Mock::given(method("GET"))
             .and(path(LIST_PATH))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -881,7 +886,7 @@ mod delete_pin_tests {
             .expect(1)
             .mount(&server)
             .await;
-        migration(&name, "completed").expect(2).mount(&server).await;
+        migration(&name, "pinned").expect(2).mount(&server).await;
         Mock::given(method("GET"))
             .and(path(LIST_PATH))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
