@@ -1672,6 +1672,34 @@ async fn streams_owner_scoped_backup_and_archive_status_without_exposing_ticket_
     assert_eq!(changed["backup_id"], initial["backup_id"]);
     assert_ne!(changed["outputs_revision"], initial["outputs_revision"]);
 
+    // A new pin set and its later transition each change the revision.
+    let mut changed = changed;
+    for statement in [
+        "INSERT INTO pin_sets(backup_id,owner_id,state,provider_ids)
+         VALUES($1::text::uuid,$2::text::uuid,'queued','{}')",
+        "UPDATE pin_sets SET state='running'
+         WHERE backup_id=$1::text::uuid AND owner_id=$2::text::uuid",
+    ] {
+        sqlx::query(statement)
+            .bind(&backup.id)
+            .bind(&alice)
+            .execute(&test.db.pool)
+            .await
+            .unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(7), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let next: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        assert_eq!(next["state"], initial["state"]);
+        assert_ne!(next["outputs_revision"], changed["outputs_revision"]);
+        let fields = next.as_object().unwrap();
+        assert_eq!(fields.len(), 7);
+        assert!(!fields.contains_key("pin_sets"));
+        changed = next;
+    }
+
     socket.close(None).await.unwrap();
     let rest: Backup = api
         .get(format!("http://{addr}/v2/backups/{}", backup.id))
