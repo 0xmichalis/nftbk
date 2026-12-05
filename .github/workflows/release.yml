@@ -35,7 +35,7 @@ jobs:
     permissions:
       contents: read
       packages: write
-    uses: 0xmichalis/repo-tooling/.github/workflows/rust-docker-publish.yml@742025f8aad5120ad0cccb8408f71b71b608264f
+    uses: 0xmichalis/repo-tooling/.github/workflows/rust-docker-publish.yml@bf2a1994cc347fc6924877153dd3c26df5db9893
     with:
       image: ghcr.io/${{ github.repository_owner }}/nftbk-server
       release-tag: ${{ github.event.inputs.tag || github.ref_name }}
@@ -51,7 +51,7 @@ jobs:
       contents: write # create the release
     steps:
     - name: Create GitHub Release
-      uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+      uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
       with:
         tag_name: ${{ env.RELEASE_TAG }}
         draft: false

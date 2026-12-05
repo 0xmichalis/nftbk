@@ -23,15 +23,15 @@ env:
 
 jobs:
   checks:
-    uses: 0xmichalis/repo-tooling/.github/workflows/rust-ci.yml@bfddb8ac3808b18b4dfff99cb030099b8331f0ad
+    uses: 0xmichalis/repo-tooling/.github/workflows/rust-ci.yml@bf2a1994cc347fc6924877153dd3c26df5db9893
     with:
       run-tests: false
 
   markdownlint:
-    uses: 0xmichalis/repo-tooling/.github/workflows/markdownlint.yml@bfddb8ac3808b18b4dfff99cb030099b8331f0ad
+    uses: 0xmichalis/repo-tooling/.github/workflows/markdownlint.yml@bf2a1994cc347fc6924877153dd3c26df5db9893
 
   lint:
-    uses: 0xmichalis/repo-tooling/.github/workflows/dockerfile-lint.yml@bfddb8ac3808b18b4dfff99cb030099b8331f0ad
+    uses: 0xmichalis/repo-tooling/.github/workflows/dockerfile-lint.yml@bf2a1994cc347fc6924877153dd3c26df5db9893
 
   sqlx:
     name: Check SQLx Cache
@@ -206,7 +206,7 @@ jobs:
     permissions:
       packages: write
       contents: read
-    uses: 0xmichalis/repo-tooling/.github/workflows/rust-docker-publish.yml@742025f8aad5120ad0cccb8408f71b71b608264f
+    uses: 0xmichalis/repo-tooling/.github/workflows/rust-docker-publish.yml@bf2a1994cc347fc6924877153dd3c26df5db9893
     with:
       image: ghcr.io/${{ github.repository_owner }}/nftbk-server
     secrets:
