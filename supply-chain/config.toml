@@ -1282,7 +1282,7 @@ version = "0.6.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.serde_json]]
-version = "1.0.148"
+version = "1.0.157"
 criteria = "safe-to-deploy"
 
 [[exemptions.serde_path_to_error]]
