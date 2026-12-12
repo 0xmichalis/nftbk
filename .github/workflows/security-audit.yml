@@ -15,4 +15,4 @@ concurrency:
 
 jobs:
   audit:
-    uses: 0xmichalis/repo-tooling/.github/workflows/rust-audit.yml@bf2a1994cc347fc6924877153dd3c26df5db9893
+    uses: 0xmichalis/repo-tooling/.github/workflows/rust-audit.yml@f63c7362ae240ba273adb11b32d114dff2de7f10
