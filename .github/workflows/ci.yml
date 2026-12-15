@@ -206,7 +206,7 @@ jobs:
     permissions:
       packages: write
       contents: read
-    uses: 0xmichalis/repo-tooling/.github/workflows/rust-docker-publish.yml@f63c7362ae240ba273adb11b32d114dff2de7f10
+    uses: 0xmichalis/repo-tooling/.github/workflows/docker-image.yml@32d79a59748ce7d1b094326c8ea6ab8bf0605aa5
     with:
       image: ghcr.io/${{ github.repository_owner }}/nftbk-server
     secrets:
