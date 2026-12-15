@@ -10,13 +10,11 @@ contracts. Single crate: `src/lib.rs` plus binaries in `src/bin/`.
 it before calling a change done. The pre-commit hook runs it too and
 re-stages whatever it reformats.
 
-Cargo needs `SQLX_OFFLINE=true`; the Makefile targets (`make test`,
-`make check`, `make build`, `make clippy`) set it. Seeing
-`error communicating with database` means cargo ran without it.
-
-After changing a `sqlx::query!` call, refresh `.sqlx/` with
-`make sqlxprepare` (needs `make start-db` and `DATABASE_URL` from `.env`).
-CI fails on a stale cache.
+Queries are runtime `sqlx::query` calls, so cargo builds without a
+database. If you add a compile-time `sqlx::query!` macro, build through the
+Makefile targets (they set `SQLX_OFFLINE=true`) and refresh `.sqlx/` with
+`make sqlxprepare` (needs `make start-db` and `DATABASE_URL` from `.env`);
+CI's `cargo sqlx prepare --check` fails on a stale cache.
 
 ## Testing
 
