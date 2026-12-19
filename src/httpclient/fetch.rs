@@ -509,6 +509,25 @@ mod try_fetch_response_tests {
     }
 
     #[tokio::test]
+    async fn fetches_ar_urls_from_arweave_gateways() {
+        let gateway = MockServer::start().await;
+        let unused = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(ARWEAVE_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_string("arweave"))
+            .expect(1)
+            .mount(&gateway)
+            .await;
+
+        let client = with_arweave_gateways([&gateway, &unused]);
+        let url = format!("ar:/{ARWEAVE_PATH}");
+        let (result, status) = super::try_fetch_response(&client, &url, &[], &HashMap::new()).await;
+        assert_eq!(status, Some(reqwest::StatusCode::OK));
+        let body = result.unwrap().bytes().await.unwrap();
+        assert_eq!(body.as_ref(), b"arweave");
+    }
+
+    #[tokio::test]
     async fn reports_failed_arweave_fallbacks() {
         let origin = MockServer::start().await;
         let fallback = MockServer::start().await;
