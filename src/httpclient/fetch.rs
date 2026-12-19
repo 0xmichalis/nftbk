@@ -1,6 +1,7 @@
 use reqwest::{Method, header::CONTENT_LENGTH};
 use tracing::{info, warn};
 
+use crate::arweave::arweave_gateway_urls;
 use crate::envvar::Env;
 use crate::errors::endpoint_host;
 use crate::ipfs::config::IpfsGatewayConfig;
@@ -71,10 +72,32 @@ pub(crate) async fn try_fetch_response(
     }
 }
 
-/// Retry a failed HTTP request against configured IPFS gateways using the
-/// provided HTTP method so both GET and HEAD flows can share the same logic.
-/// The original error is logged for context and returned if no gateway
-/// succeeds.
+/// `url` on the configured gateways of its storage network, with the
+/// network's name for logs and errors. IPFS gateways may carry bearer tokens;
+/// Arweave gateways are public.
+fn gateway_alternatives(
+    client: &HttpClient,
+    url: &str,
+    gateways: &[IpfsGatewayConfig],
+    env: &dyn Env,
+) -> Option<(&'static str, Vec<GatewayUrl>)> {
+    if let Some(urls) = generate_url_for_gateways(url, gateways, env) {
+        return Some(("IPFS", urls));
+    }
+    let urls = arweave_gateway_urls(url, client.arweave_gateways)?
+        .into_iter()
+        .map(|url| GatewayUrl {
+            url,
+            bearer_token: None,
+        })
+        .collect();
+    Some(("Arweave", urls))
+}
+
+/// Retry a failed HTTP request against the configured IPFS or Arweave
+/// gateways using the provided HTTP method so both GET and HEAD flows can
+/// share the same logic. The original error is logged for context and
+/// returned if no gateway succeeds.
 async fn retry_with_gateways_with_method(
     client: &HttpClient,
     url: &str,
@@ -83,14 +106,15 @@ async fn retry_with_gateways_with_method(
     method: Method,
     env: &dyn Env,
 ) -> anyhow::Result<reqwest::Response> {
-    let gateway_urls = match generate_url_for_gateways(url, gateways, env) {
-        Some(urls) => {
+    let (network, gateway_urls) = match gateway_alternatives(client, url, gateways, env) {
+        Some(alternatives) => {
             warn!(
-                "IPFS gateway error for {}, retrying with other gateways: {}",
+                "{} gateway error for {}, retrying with other gateways: {}",
+                alternatives.0,
                 endpoint_host(url),
                 original_error
             );
-            urls
+            alternatives
         }
         None => return Err(original_error),
     };
@@ -114,14 +138,14 @@ async fn retry_with_gateways_with_method(
                 let status = response.status();
                 if status.is_success() {
                     info!(
-                        "Received successful response from alternative IPFS gateway: {} (status: {})",
+                        "Received successful response from alternative {network} gateway: {} (status: {})",
                         endpoint_host(&new_url),
                         status
                     );
                     return Ok(response);
                 } else {
                     warn!(
-                        "Alternative IPFS gateway {} failed: {status}",
+                        "Alternative {network} gateway {} failed: {status}",
                         endpoint_host(&new_url)
                     );
                     fallback_errors.push(create_http_error(status).to_string());
@@ -129,7 +153,7 @@ async fn retry_with_gateways_with_method(
             }
             Err(err) => {
                 warn!(
-                    "Failed to fetch from IPFS gateway {}: {}",
+                    "Failed to fetch from {network} gateway {}: {}",
                     endpoint_host(&new_url),
                     err
                 );
@@ -142,7 +166,7 @@ async fn retry_with_gateways_with_method(
         Err(original_error)
     } else {
         Err(original_error.context(format!(
-            "IPFS gateway fallbacks failed: {}",
+            "{network} gateway fallbacks failed: {}",
             fallback_errors.join("; ")
         )))
     }
@@ -242,7 +266,7 @@ fn extract_content_length(response: &reqwest::Response) -> Option<u64> {
 }
 
 /// Attempt to read the `Content-Length` of `url` using HEAD requests, falling
-/// back to alternate IPFS gateways when available. Returns the parsed byte size
+/// back to alternate IPFS or Arweave gateways when available. Returns the parsed byte size
 /// and the HTTP status code (if any) encountered while probing.
 pub(crate) async fn try_head_content_length(
     client: &HttpClient,
@@ -449,6 +473,92 @@ mod try_fetch_response_tests {
         let message = format!("{:#}", result.unwrap_err());
         assert!(message.contains("404 Not Found"));
         assert!(message.contains("403 Forbidden"));
+    }
+
+    const ARWEAVE_PATH: &str = "/9tG1rdh1YimAhGbDPmhdHzURq6JreREhuV4coM3nJMU/art.mp4";
+
+    fn with_arweave_gateways(gateways: [&MockServer; 2]) -> HttpClient {
+        let mut client = HttpClient::new();
+        client.arweave_gateways = Box::leak(Box::new(gateways.map(|g| leak_str(g.uri()))));
+        client
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_other_arweave_gateways() {
+        let origin = MockServer::start().await;
+        let fallback = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(ARWEAVE_PATH))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&origin)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(ARWEAVE_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_string("arweave"))
+            .expect(1)
+            .mount(&fallback)
+            .await;
+
+        let client = with_arweave_gateways([&origin, &fallback]);
+        let url = format!("{}{ARWEAVE_PATH}?v=1", origin.uri());
+        let (result, status) = super::try_fetch_response(&client, &url, &[], &HashMap::new()).await;
+        assert_eq!(status, Some(reqwest::StatusCode::OK));
+        let body = result.unwrap().bytes().await.unwrap();
+        assert_eq!(body.as_ref(), b"arweave");
+    }
+
+    #[tokio::test]
+    async fn reports_failed_arweave_fallbacks() {
+        let origin = MockServer::start().await;
+        let fallback = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(ARWEAVE_PATH))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&origin)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(ARWEAVE_PATH))
+            .respond_with(ResponseTemplate::new(502))
+            .expect(1)
+            .mount(&fallback)
+            .await;
+
+        let client = with_arweave_gateways([&origin, &fallback]);
+        let url = format!("{}{ARWEAVE_PATH}", origin.uri());
+        let (result, status) = super::try_fetch_response(&client, &url, &[], &HashMap::new()).await;
+        assert_eq!(status, Some(reqwest::StatusCode::NOT_FOUND));
+        let message = format!("{:#}", result.unwrap_err());
+        assert!(
+            message.contains("Arweave gateway fallbacks failed"),
+            "{message}"
+        );
+        assert!(message.contains("404 Not Found"), "{message}");
+        assert!(message.contains("502 Bad Gateway"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn keeps_other_urls_off_arweave_gateways() {
+        let origin = MockServer::start().await;
+        let fallback = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/metadata/1"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&origin)
+            .await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&fallback)
+            .await;
+
+        let client = with_arweave_gateways([&origin, &fallback]);
+        let url = format!("{}/metadata/1", origin.uri());
+        let (result, status) = super::try_fetch_response(&client, &url, &[], &HashMap::new()).await;
+        assert_eq!(status, Some(reqwest::StatusCode::NOT_FOUND));
+        assert!(result.is_err());
     }
 
     #[tokio::test]

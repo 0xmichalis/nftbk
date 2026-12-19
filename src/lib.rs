@@ -1,3 +1,4 @@
+mod arweave;
 pub mod backup;
 pub mod chain;
 pub mod cli;

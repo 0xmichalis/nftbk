@@ -22,7 +22,7 @@ flowchart LR
     db[("PostgreSQL")]
     server_files[("On-disk<br/>blob store")]
     rpc["EVM and Tezos RPCs"]
-    content["HTTP(S) sources<br/>and IPFS gateways"]
+    content["HTTP(S) sources,<br/>IPFS and Arweave gateways"]
     pins["IPFS pinning<br/>providers"]
     facilitator["x402 facilitator"]
 
