@@ -6,9 +6,10 @@ use anyhow::{Context, Result, anyhow};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use tezos_contract::{BigMap, ContractFetcher, Error as ContractError};
-use tezos_core::types::encoded::{ContractHash, Encoded};
+use tezos_core::Tezos;
+use tezos_core::types::encoded::{ContractHash, Encoded, ScriptExprHash};
 use tezos_core::types::number::Int;
-use tezos_michelson::michelson::data;
+use tezos_michelson::michelson::{Michelson, data};
 use tezos_rpc::Error as RpcError;
 use tezos_rpc::client::TezosRpc;
 use tezos_rpc::http::default::HttpClient as TezosHttpClient;
@@ -97,10 +98,18 @@ impl TezosChainProcessor {
         token_id: Int,
         block: Option<&BlockId>,
     ) -> Result<String> {
-        let value = map
-            .get_value(&self.rpc, data::int(token_id), block)
+        let key = big_map_key(map, token_id).context("Could not read Tezos token metadata")?;
+        // BigMap::get_value POSTs to .../normalized, which TzKT's public RPC
+        // rejects at any block but head. The GET form serves any block and
+        // returns the same Micheline for TZIP-12's pair nat (map string bytes).
+        let mut request = self.rpc.get_big_map_value(map.id, &key);
+        if let Some(block) = block {
+            request = request.block_id(block);
+        }
+        let value = request
+            .send()
             .await
-            .map_err(contract_error)
+            .map_err(rpc_error)
             .context("Could not read Tezos token metadata")?;
 
         // Convert to JSON to access the raw hex string
@@ -333,6 +342,14 @@ pub(crate) async fn fetch_contract_extras(
     Ok(Vec::new())
 }
 
+/// Hashes the packed token ID the way BigMap::get_value does.
+fn big_map_key(map: &BigMap, token_id: Int) -> Result<ScriptExprHash> {
+    let key: Michelson = data::int(token_id);
+    let packed = key.pack(Some(&map.key_type))?;
+    let hash = Tezos::default().get_crypto().blake2b(&packed, 32)?;
+    Ok(ScriptExprHash::try_from(&hash)?)
+}
+
 fn contract_error(error: ContractError) -> anyhow::Error {
     match error {
         ContractError::Rpc { source } => rpc_error(source),
@@ -494,12 +511,10 @@ pub(crate) mod rpc_fixture {
             "exprtZBwZUeYYYfUs9B9Rg2ywHezVHnCCnmF9WsDQVrs582dSK63dC",
             "expru2dKqDfZG8hu4wNGkiyunvq2hdSKuVYtcKta7BWP6Q18oNxKjS",
         ];
-        Mock::given(method("POST"))
-            .and(path(format!(
-                "/chains/main/blocks/{block}/context/big_maps/{id}/{}/normalized",
-                KEYS[token]
-            )))
-            .and(body_json(json!({"unparsing_mode": "Optimized_legacy"})))
+        Mock::given(method("GET")).and(path(format!(
+            "/chains/main/blocks/{block}/context/big_maps/{id}/{}",
+            KEYS[token]
+        )))
     }
 
     pub(crate) fn key(block: &str, id: u32, token: usize, uri: &str) -> Mock {
@@ -610,7 +625,7 @@ mod get_uri_tests {
     use tokio::sync::Notify;
     use wiremock::{
         Mock, MockServer, Request, ResponseTemplate,
-        matchers::{method, path},
+        matchers::{method, path, path_regex},
     };
 
     use super::rpc_fixture::*;
@@ -679,7 +694,7 @@ mod get_uri_tests {
         let server = MockServer::start().await;
         head(BLOCK).mount(&server).await;
         script_request(BLOCK, CONTRACT)
-            .respond_with(ResponseTemplate::new(503).set_body_string("Temporarily unavailable"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("Internal error"))
             .up_to_n_times(1)
             .with_priority(1)
             .expect(1)
@@ -777,6 +792,27 @@ mod get_uri_tests {
     }
 
     #[tokio::test]
+    async fn reads_token_metadata_with_get_where_the_rpc_rejects_normalized_posts() {
+        let server = MockServer::start().await;
+        head(BLOCK).mount(&server).await;
+        script(BLOCK, CONTRACT, 42).mount(&server).await;
+        // TzKT's public RPC answers this with an empty 401 at a block hash.
+        Mock::given(method("POST"))
+            .and(path_regex(r"/context/big_maps/.*/normalized$"))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(0)
+            .mount(&server)
+            .await;
+        key(BLOCK, 42, 0, "ipfs://available").mount(&server).await;
+
+        let snapshot = TezosSnapshot::new(&server.uri(), storage(), 0, 1).unwrap();
+        assert_eq!(
+            snapshot.get_uri(&token(CONTRACT, 0)).await.unwrap(),
+            "ipfs://available"
+        );
+    }
+
+    #[tokio::test]
     async fn standalone_processor_uses_current_head_for_each_token() {
         let server = MockServer::start().await;
         head(BLOCK).expect(0).mount(&server).await;
@@ -802,7 +838,7 @@ mod get_uri_tests {
         let head_route = format!("/v2/{KEY}{HEAD_PATH}");
         Mock::given(method("GET"))
             .and(path(&head_route))
-            .respond_with(ResponseTemplate::new(503).set_body_json(json!([
+            .respond_with(ResponseTemplate::new(500).set_body_json(json!([
                 {"kind": "temporary", "id": "proxy.unavailable", "message": &head_route}
             ])))
             .expect(1)
@@ -819,6 +855,44 @@ mod get_uri_tests {
         let error = snapshot.get_uri(&token).await.unwrap_err();
         assert!(format!("{error:#}").contains("Could not resolve Tezos head"));
         assert!(!format!("{error:?}").contains(KEY));
+    }
+}
+
+#[cfg(test)]
+mod big_map_key_tests {
+    use serde_json::json;
+    use tezos_michelson::micheline::Micheline;
+    use tezos_michelson::michelson::types::Type;
+
+    use super::*;
+
+    fn map() -> BigMap {
+        let key_type: Micheline = serde_json::from_value(json!({"prim": "nat"})).unwrap();
+        let value_type: Micheline = serde_json::from_value(json!({"prim": "bytes"})).unwrap();
+        BigMap {
+            id: 42,
+            name: Some("token_metadata".into()),
+            key_type: Type::try_from(key_type).unwrap(),
+            value_type: Type::try_from(value_type).unwrap(),
+        }
+    }
+
+    #[test]
+    fn hashes_packed_nat_token_ids() {
+        // TzKT reports these hashes for the token_metadata nat keys on mainnet.
+        for (token_id, expected) in [
+            (
+                "0",
+                "exprtZBwZUeYYYfUs9B9Rg2ywHezVHnCCnmF9WsDQVrs582dSK63dC",
+            ),
+            (
+                "805442",
+                "expruKnov8iDeLaAf7iNMtf8NygcawKEnVrpfhPBHEJ3Pdq9ccad7a",
+            ),
+        ] {
+            let key = big_map_key(&map(), Int::from(token_id).unwrap()).unwrap();
+            assert_eq!(key.value(), expected);
+        }
     }
 }
 
