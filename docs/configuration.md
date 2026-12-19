@@ -57,6 +57,37 @@ verification_key = "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----\n"
 The server also accepts a static bearer token from `NFTBK_AUTH_TOKEN`.
 Set the same variable for the CLI when connecting with that token.
 
+## Archive expiry
+
+The server keeps downloadable archives for three days by default.
+`--pruner-retention-days` sets the default and maximum from 1 to 365 days.
+The retention period starts when the archive finishes building. Expiry
+leaves the backup record and its IPFS pins intact.
+
+To exempt an account, look up its owner UUID in the server database. Run
+this in `psql` and enter the exact issuer and subject of the account.
+
+```sql
+\prompt 'Issuer: ' issuer
+\prompt 'Subject: ' subject
+SELECT id FROM principals WHERE issuer = :'issuer' AND subject = :'subject';
+```
+
+Set `NFTBK_ARCHIVE_EXPIRY_EXEMPT_OWNER_IDS` in the server's private `.env`
+to a comma-separated list of those UUIDs. Restart every server and worker
+using that database with the same list. Leave the variable unset for normal
+expiry. The server rejects empty entries, malformed or unknown UUIDs and
+lists longer than 4096 bytes.
+
+Existing and new ready or partial archives for these owners report
+`expires_at: null` and remain downloadable until manually deleted. A null
+date on an unfinished archive means the deadline has yet to be set.
+Download links and payment quotes still expire. Exemptions cannot recover
+expired or deleted archives.
+
+**Removing an owner restores the original deadlines.** Overdue archives
+become unavailable immediately and the next cleanup can delete them.
+
 ## Backup status WebSocket
 
 WebSockets are off by default. To enable them, configure API authentication

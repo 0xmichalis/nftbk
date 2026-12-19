@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use sha2::{Digest, Sha256};
 use tracing::info;
 
+use crate::envvar::ProcessEnv;
 use crate::ipfs::IpfsPinningConfig;
 use crate::server::auth::jwt::JwtCredential;
 use crate::server::database::Db;
@@ -74,6 +75,8 @@ pub async fn run_server(config: ServerConfig) -> anyhow::Result<()> {
         (1..=365).contains(&config.pruner_retention_days),
         "Retention must be between 1 and 365 days"
     );
+    let exempt_owners = config::archive_expiry_exempt_owners(&ProcessEnv)?;
+    let exempt_owner_count = exempt_owners.len();
     let database_url = std::env::var("DATABASE_URL")?;
     let db = Db::new(
         &database_url,
@@ -83,7 +86,9 @@ pub async fn run_server(config: ServerConfig) -> anyhow::Result<()> {
     .configure(
         config.backup_queue_size,
         config.pin_monitor_interval_seconds,
-    );
+    )
+    .with_archive_expiry_exemptions(exempt_owners)
+    .await?;
     let issuers: BTreeSet<&str> = config
         .jwt_credentials
         .iter()
@@ -152,7 +157,7 @@ pub async fn run_server(config: ServerConfig) -> anyhow::Result<()> {
     let workers = workers::spawn_workers(config.backup_parallelism, state.clone());
     let maintenance = workers::spawn_maintenance(state.clone());
     let listener = tokio::net::TcpListener::bind(&config.listen_address).await?;
-    info!(address=%config.listen_address,version=env!("CARGO_PKG_VERSION"),"Serving nftbk API v2");
+    info!(address=%config.listen_address,version=env!("CARGO_PKG_VERSION"),archive_expiry_exempt_owners=exempt_owner_count,"Serving nftbk API v2");
     let shutdown = state.shutdown_flag.clone();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {

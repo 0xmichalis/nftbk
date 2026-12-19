@@ -200,6 +200,7 @@ pub struct Archive {
     #[schema(maximum = 100)]
     pub progress_percent: u8,
     pub format: ArchiveFormat,
+    /// Null before completion or when a ready or partial archive has no expiry.
     pub expires_at: Option<DateTime<Utc>>,
     pub sha256: Option<String>,
     pub size_bytes: Option<u64>,

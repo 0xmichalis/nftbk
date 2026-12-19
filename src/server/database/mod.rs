@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use base64::Engine;
@@ -19,6 +20,7 @@ pub struct Db {
     pub pool: PgPool,
     queue_capacity: usize,
     pin_check_interval_seconds: u64,
+    archive_expiry_exempt_owners: Vec<String>,
 }
 
 fn uuid() -> String {
@@ -38,21 +40,20 @@ fn view(resource: Resource) -> &'static str {
         Resource::Pin => "api_pins",
     }
 }
-async fn document(
-    connection: &mut PgConnection,
-    resource: Resource,
-    owner: &str,
-    id: &str,
-) -> Result<Option<Value>> {
-    let query = format!(
-        "SELECT document FROM {} WHERE owner_id=$1::text::uuid AND id=$2::text::uuid",
-        view(resource)
-    );
-    Ok(sqlx::query_scalar(&query)
-        .bind(owner)
-        .bind(id)
-        .fetch_optional(connection)
-        .await?)
+fn clear_archive_expiry(resource: Resource, document: &mut Value) {
+    let archives = match resource {
+        Resource::Archive => std::slice::from_mut(document),
+        Resource::Backup => match document.get_mut("archives") {
+            Some(Value::Array(archives)) => archives,
+            _ => return,
+        },
+        _ => return,
+    };
+    for archive in archives {
+        if matches!(archive["state"].as_str(), Some("ready" | "partial")) {
+            archive["expires_at"] = Value::Null;
+        }
+    }
 }
 async fn fence(connection: &mut PgConnection, claim: &Claim) -> Result<()> {
     let active: Option<String> = sqlx::query_scalar("SELECT id::text FROM operations WHERE id=$1::text::uuid AND lease_token=$2::text::uuid AND state='running' AND lease_until>now() FOR UPDATE")
@@ -88,6 +89,7 @@ impl Db {
             pool,
             queue_capacity: 1024,
             pin_check_interval_seconds: 3600,
+            archive_expiry_exempt_owners: Vec::new(),
         }
     }
 
@@ -95,6 +97,56 @@ impl Db {
         self.queue_capacity = queue_capacity;
         self.pin_check_interval_seconds = pin_check_interval_seconds;
         self
+    }
+
+    pub async fn with_archive_expiry_exemptions(mut self, owners: BTreeSet<Uuid>) -> Result<Self> {
+        let ids: Vec<String> = owners.into_iter().map(|id| id.to_string()).collect();
+        if !ids.is_empty() {
+            let count: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM principals WHERE id = ANY($1::text[]::uuid[])",
+            )
+            .bind(&ids)
+            .fetch_one(&self.pool)
+            .await?;
+            if count != ids.len() as i64 {
+                return Err(DatabaseError::Invalid(
+                    "Unknown owner in archive expiry exclusions".into(),
+                ));
+            }
+        }
+        self.archive_expiry_exempt_owners = ids;
+        Ok(self)
+    }
+
+    fn archive_expiry_exempt(&self, owner: &str) -> bool {
+        self.archive_expiry_exempt_owners
+            .binary_search_by(|id| id.as_str().cmp(owner))
+            .is_ok()
+    }
+
+    async fn document(
+        &self,
+        connection: &mut PgConnection,
+        resource: Resource,
+        owner: &str,
+        id: &str,
+    ) -> Result<Option<Value>> {
+        let query = format!(
+            "SELECT document FROM {} WHERE owner_id=$1::text::uuid AND id=$2::text::uuid",
+            view(resource)
+        );
+        let mut document = sqlx::query_scalar(&query)
+            .bind(owner)
+            .bind(id)
+            .fetch_optional(connection)
+            .await?;
+        // Keep the original deadline in storage so removing an exemption restores it.
+        if self.archive_expiry_exempt(owner)
+            && let Some(value) = &mut document
+        {
+            clear_archive_expiry(resource, value);
+        }
+        Ok(document)
     }
 
     pub async fn new(url: &str, max_connections: u32) -> anyhow::Result<Self> {
@@ -162,7 +214,8 @@ impl Database for Db {
         sqlx::query_scalar("SELECT storage_key FROM archives WHERE id=$1::text::uuid AND owner_id=$2::text::uuid AND storage_key IS NOT NULL").bind(id).bind(owner).fetch_optional(&self.pool).await?.ok_or(DatabaseError::NotFound)
     }
     async fn get(&self, resource: Resource, owner: &str, id: &str) -> Result<Option<Value>> {
-        document(&mut *self.pool.acquire().await?, resource, owner, id).await
+        self.document(&mut *self.pool.acquire().await?, resource, owner, id)
+            .await
     }
 
     async fn backup_status(&self, owner: &str, id: &str) -> Result<Option<Value>> {
@@ -282,14 +335,17 @@ impl Database for Db {
         } else {
             None
         };
-        Ok(Collection {
-            data: rows
-                .into_iter()
-                .take(limit)
-                .map(|r| r.get("document"))
-                .collect(),
-            next_cursor,
-        })
+        let mut data: Vec<Value> = rows
+            .into_iter()
+            .take(limit)
+            .map(|r| r.get("document"))
+            .collect();
+        if self.archive_expiry_exempt(owner) {
+            for value in &mut data {
+                clear_archive_expiry(resource, value);
+            }
+        }
+        Ok(Collection { data, next_cursor })
     }
 
     async fn create(&self, request: Create) -> Result<Value> {
@@ -302,7 +358,7 @@ impl Database for Db {
         if let Some(row)=sqlx::query("SELECT payload_hash,resource_id::text AS resource_id FROM idempotency_keys WHERE owner_id=$1::text::uuid AND endpoint=$2 AND key=$3")
             .bind(&request.owner_id).bind(endpoint).bind(&request.key).fetch_optional(&mut *tx).await? {
             if row.get::<String,_>("payload_hash")!=request.payload_hash { return Err(DatabaseError::Conflict("Idempotency-Key was already used with a different payload".into())); }
-            let result=document(&mut tx,request.resource,&request.owner_id,&row.get::<String,_>("resource_id")).await?.ok_or(DatabaseError::NotFound)?;
+            let result=self.document(&mut tx,request.resource,&request.owner_id,&row.get::<String,_>("resource_id")).await?.ok_or(DatabaseError::NotFound)?;
             tx.commit().await?; return Ok(result);
         }
         sqlx::query("SELECT pg_advisory_xact_lock(881002)")
@@ -399,7 +455,8 @@ impl Database for Db {
                 pricing_version,
                 specification_hash,
             } => {
-                let backup = document(&mut tx, Resource::Backup, &request.owner_id, &backup_id)
+                let backup = self
+                    .document(&mut tx, Resource::Backup, &request.owner_id, &backup_id)
                     .await?
                     .ok_or(DatabaseError::NotFound)?;
                 if !matches!(backup["state"].as_str(), Some("ready" | "partial")) {
@@ -443,7 +500,8 @@ impl Database for Db {
         }
         sqlx::query("INSERT INTO idempotency_keys(owner_id,endpoint,key,payload_hash,resource_id) VALUES($1::text::uuid,$2,$3,$4,$5::text::uuid)")
             .bind(&request.owner_id).bind(endpoint).bind(request.key).bind(request.payload_hash).bind(&id).execute(&mut *tx).await?;
-        let result = document(&mut tx, request.resource, &request.owner_id, &id)
+        let result = self
+            .document(&mut tx, request.resource, &request.owner_id, &id)
             .await?
             .ok_or(DatabaseError::NotFound)?;
         tx.commit().await?;
@@ -457,7 +515,8 @@ impl Database for Db {
             .bind(owner)
             .execute(&mut *tx)
             .await?;
-        let target = document(&mut tx, resource, owner, id)
+        let target = self
+            .document(&mut tx, resource, owner, id)
             .await?
             .ok_or(DatabaseError::NotFound)?;
         let (kind, column) = match resource {
@@ -497,7 +556,7 @@ impl Database for Db {
                 .await?;
             }
             let result = decode(
-                document(&mut tx, Resource::Operation, owner, &op_id)
+                self.document(&mut tx, Resource::Operation, owner, &op_id)
                     .await?
                     .ok_or(DatabaseError::NotFound)?,
             )?;
@@ -531,7 +590,7 @@ impl Database for Db {
         sqlx::query(&format!("UPDATE {} SET state='deleting',deletion_requested_at=COALESCE(deletion_requested_at,now()) WHERE id=$1::text::uuid",resource.table())).bind(id).execute(&mut *tx).await?;
         let op_id = insert_operation(&mut tx, owner, kind, id, "queued").await?;
         let result = decode(
-            document(&mut tx, Resource::Operation, owner, &op_id)
+            self.document(&mut tx, Resource::Operation, owner, &op_id)
                 .await?
                 .ok_or(DatabaseError::NotFound)?,
         )?;
@@ -621,7 +680,7 @@ impl Database for Db {
         sqlx::query("UPDATE operations SET state='running',attempts=CASE WHEN EXISTS(SELECT 1 FROM operation_attempts a WHERE a.operation_id=operations.id AND a.number=operations.attempts AND a.finished_at IS NULL) THEN attempts ELSE attempts+1 END,lease_token=$2::text::uuid,lease_until=now()+interval '90 seconds',updated_at=now() WHERE id=$1::text::uuid").bind(&id).bind(&lease_token).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO operation_attempts(operation_id,number,lease_token,started_at) SELECT id,attempts,lease_token,now() FROM operations WHERE id=$1::text::uuid ON CONFLICT(operation_id,number) DO UPDATE SET lease_token=EXCLUDED.lease_token,started_at=COALESCE(operation_attempts.started_at,EXCLUDED.started_at)").bind(&id).execute(&mut *tx).await?;
         let operation: Operation = decode(
-            document(&mut tx, Resource::Operation, &owner, &id)
+            self.document(&mut tx, Resource::Operation, &owner, &id)
                 .await?
                 .ok_or(DatabaseError::NotFound)?,
         )?;
@@ -673,7 +732,7 @@ impl Database for Db {
         };
         let pins:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(p)-'error' FROM provider_pins p JOIN pin_memberships m ON m.pin_id=p.id WHERE m.pin_set_id=$1::text::uuid ORDER BY p.id").bind(&claim.operation.target_id).fetch_all(&mut *tx).await?;
         let archive = if claim.operation.kind.ends_with("archive") {
-            document(
+            self.document(
                 &mut tx,
                 Resource::Archive,
                 &claim.owner_id,
@@ -684,7 +743,7 @@ impl Database for Db {
             None
         };
         let pin_set = if matches!(claim.operation.kind.as_str(), "pin" | "delete_pin_set") {
-            document(
+            self.document(
                 &mut tx,
                 Resource::PinSet,
                 &claim.owner_id,
@@ -1044,7 +1103,15 @@ impl Database for Db {
         )
         .execute(&mut *tx)
         .await?;
-        let expired=sqlx::query("SELECT id::text AS id,owner_id::text AS owner_id FROM archives WHERE state IN('ready','partial') AND expires_at<=now() FOR UPDATE SKIP LOCKED").fetch_all(&mut *tx).await?;
+        let expired = sqlx::query(
+            "SELECT id::text AS id, owner_id::text AS owner_id FROM archives
+             WHERE state IN ('ready','partial') AND expires_at <= now()
+               AND owner_id <> ALL($1::text[]::uuid[])
+             FOR UPDATE SKIP LOCKED",
+        )
+        .bind(&self.archive_expiry_exempt_owners)
+        .fetch_all(&mut *tx)
+        .await?;
         for row in expired {
             let id: String = row.get("id");
             sqlx::query("UPDATE archives SET state='expired' WHERE id=$1::text::uuid")
@@ -1186,6 +1253,30 @@ pub fn decode_cursor(cursor: &str) -> Result<(DateTime<Utc>, String)> {
         .map_err(|_| DatabaseError::Invalid("Invalid cursor".into()))?;
     Uuid::parse_str(&decoded.1).map_err(|_| DatabaseError::Invalid("Invalid cursor".into()))?;
     Ok(decoded)
+}
+
+#[cfg(test)]
+mod clear_archive_expiry_tests {
+    use super::*;
+
+    #[test]
+    fn only_removes_deadlines_for_downloadable_archives() {
+        let mut backup = json!({"archives": [
+            {"state": "ready", "expires_at": "future"},
+            {"state": "partial", "expires_at": "past"},
+            {"state": "expired", "expires_at": "past"},
+            {"state": "deleted", "expires_at": "past"},
+        ]});
+        clear_archive_expiry(Resource::Backup, &mut backup);
+        assert_eq!(backup["archives"][0].get("expires_at"), Some(&Value::Null));
+        assert_eq!(backup["archives"][1].get("expires_at"), Some(&Value::Null));
+        assert_eq!(backup["archives"][2]["expires_at"], "past");
+        assert_eq!(backup["archives"][3]["expires_at"], "past");
+
+        let mut quote = json!({"state": "ready", "expires_at": "future"});
+        clear_archive_expiry(Resource::Quote, &mut quote);
+        assert_eq!(quote["expires_at"], "future");
+    }
 }
 
 #[cfg(test)]
