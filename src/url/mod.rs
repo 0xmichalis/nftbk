@@ -1,6 +1,7 @@
 use base64::Engine;
 use url::Url;
 
+use crate::arweave::ARWEAVE_GATEWAYS;
 use crate::ipfs::config::{IPFS_GATEWAYS, IpfsGatewayConfig};
 use crate::ipfs::url::get_ipfs_gateway_urls_with_gateways;
 
@@ -90,8 +91,8 @@ pub fn resolve_url_with_gateways(url: &str, gateways: &[IpfsGatewayConfig]) -> S
     ) {
         return url.to_string();
     }
-    if url.starts_with("ar://") {
-        return format!("https://arweave.net/{}", url.trim_start_matches("ar://"));
+    if let Some(path) = url.strip_prefix("ar://") {
+        return format!("{}/{path}", ARWEAVE_GATEWAYS[0]);
     }
     let urls = get_ipfs_gateway_urls_with_gateways(url, gateways);
     urls.into_iter().next().unwrap_or_else(|| url.to_string())

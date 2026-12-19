@@ -92,9 +92,11 @@ destinations, including every redirect and DNS result. Content fetches
 ignore proxy environment variables; configured RPC, pinning, and payment
 endpoints retain their existing network access.
 
-HTTP(S) URLs are tried unchanged before falling back to IPFS gateways.
-IPFS URIs use Filebase and Pinata, preferring authenticated gateways.
-Artwork query parameters and fragments are preserved when switching
+HTTP(S) URLs are tried unchanged before falling back to IPFS or Arweave
+gateways. IPFS URIs use Filebase and Pinata, preferring authenticated
+gateways. Arweave transactions use arweave.net, then turbo-gateway.com,
+ar-io.dev and frostor.xyz; this covers `ar://` URIs and links to any of those
+gateways. Artwork query parameters and fragments are preserved when switching
 gateways.
 
 Downloads allow 10 seconds to connect, 30 seconds per read, and 5 minutes

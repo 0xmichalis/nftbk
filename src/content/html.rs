@@ -111,7 +111,8 @@ pub(crate) fn strip_gateway_injected_markup(html: &str) -> String {
     honeypot_regex.replace_all(html, "").into_owned()
 }
 
-/// Fetch `absolute_url` (with IPFS gateway fallback) and stream it to `resource_path`.
+/// Fetch `absolute_url` (with IPFS or Arweave gateway fallback) and stream it to
+/// `resource_path`.
 pub(crate) async fn download_resource(
     client: &HttpClient,
     absolute_url: &str,

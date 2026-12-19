@@ -10,6 +10,7 @@ use tokio::sync::OnceCell;
 use tracing::info;
 use url::{Host, Url};
 
+use crate::arweave::ARWEAVE_GATEWAYS;
 use crate::content::dedup::hard_link_to_identical_sibling;
 use crate::content::get_filename;
 use crate::content::{Options, extensions, try_exists, write_and_postprocess_file};
@@ -36,6 +37,7 @@ pub(crate) use limits::response_reader;
 #[derive(Clone)]
 pub struct HttpClient {
     pub(crate) ipfs_gateways: Vec<IpfsGatewayConfig>,
+    pub(crate) arweave_gateways: &'static [&'static str],
     pub(crate) max_retries: u32,
     clients: Arc<ContentClients>,
 }
@@ -61,6 +63,7 @@ impl HttpClient {
         let ipfs_gateways = prioritize_authenticated(IPFS_GATEWAYS, &ProcessEnv);
         Self {
             ipfs_gateways,
+            arweave_gateways: ARWEAVE_GATEWAYS,
             max_retries: DEFAULT_MAX_CONTENT_REQUEST_RETRIES,
             clients: Arc::new(ContentClients::default()),
         }
