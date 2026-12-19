@@ -1,9 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::env::VarError;
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use tracing::{error, info};
+use uuid::Uuid;
 
 use crate::envvar::Env;
 use crate::errors::endpoint_host;
@@ -11,6 +13,26 @@ use crate::ipfs::IpfsPinningConfig;
 use crate::server::auth::jwt::JwtCredential;
 use crate::server::x402::{X402Config, X402ConfigRaw};
 use crate::types::ChainConfig;
+
+const EXEMPT_OWNERS: &str = "NFTBK_ARCHIVE_EXPIRY_EXEMPT_OWNER_IDS";
+
+pub(super) fn archive_expiry_exempt_owners(env: &dyn Env) -> Result<BTreeSet<Uuid>> {
+    let value = match env.var(EXEMPT_OWNERS) {
+        Err(VarError::NotPresent) => return Ok(BTreeSet::new()),
+        Err(VarError::NotUnicode(_)) => anyhow::bail!("{EXEMPT_OWNERS} must be UTF-8"),
+        Ok(value) => value,
+    };
+    // One page of 100 canonical UUIDs and delimiters fits in 4 KiB.
+    anyhow::ensure!(value.len() <= 4096, "{EXEMPT_OWNERS} exceeds 4096 bytes");
+    value
+        .split(',')
+        .map(|id| {
+            Uuid::try_parse(id.trim()).map_err(|_| {
+                anyhow::anyhow!("{EXEMPT_OWNERS} must contain comma-separated owner UUIDs")
+            })
+        })
+        .collect()
+}
 
 /// Raw configuration structure that combines chains, auth, and IPFS providers
 #[derive(Debug, Deserialize)]
@@ -168,6 +190,50 @@ pub fn load_and_validate_config(config_path: &str, env: &dyn Env) -> Result<Conf
         x402_config,
         ipfs_pinning_configs,
     })
+}
+
+#[cfg(test)]
+mod archive_expiry_exempt_owners_tests {
+    use super::*;
+
+    #[test]
+    fn defaults_to_no_exclusions_and_deduplicates_uuids() {
+        assert!(
+            archive_expiry_exempt_owners(&HashMap::new())
+                .unwrap()
+                .is_empty()
+        );
+        let a = Uuid::from_u128(10);
+        let b = Uuid::from_u128(11);
+        let ids = format!("{a}, {b},{}", a.to_string().to_uppercase());
+        let env = HashMap::from([(EXEMPT_OWNERS, ids.as_str())]);
+        assert_eq!(
+            archive_expiry_exempt_owners(&env).unwrap(),
+            BTreeSet::from([a, b])
+        );
+    }
+
+    #[test]
+    fn rejects_empty_or_invalid_entries_without_echoing_input() {
+        for value in ["", "sentinel", "00000000-0000-0000-0000-000000000001,"] {
+            let err =
+                archive_expiry_exempt_owners(&HashMap::from([(EXEMPT_OWNERS, value)])).unwrap_err();
+            assert!(!err.to_string().contains("sentinel"));
+        }
+    }
+
+    #[test]
+    fn limits_list_bytes_before_parsing() {
+        let ids = format!("{:4096}", Uuid::from_u128(1).to_string());
+        assert!(
+            archive_expiry_exempt_owners(&HashMap::from([(EXEMPT_OWNERS, ids.as_str())])).is_ok()
+        );
+        let oversized = ids + " ";
+        assert!(
+            archive_expiry_exempt_owners(&HashMap::from([(EXEMPT_OWNERS, oversized.as_str())]))
+                .is_err()
+        );
+    }
 }
 
 #[cfg(test)]

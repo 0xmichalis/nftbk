@@ -1,5 +1,6 @@
 //! Explicitly opt-in PostgreSQL integration tests. Unit tests mock Database.
 use std::assert_matches;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -426,6 +427,143 @@ async fn captures_original_metadata_and_runs_independent_archive_and_download_li
     );
     drop(state);
     drop(app);
+    database.close().await;
+}
+
+#[tokio::test]
+#[ignore = "Requires isolated PostgreSQL; run with NFTBK_INTEGRATION_DATABASE_URL"]
+async fn archive_expiry_exclusions_protect_downloads_until_removed() {
+    let database = TestDatabase::new(false).await;
+    let directory = tempfile::tempdir().unwrap();
+    let owner = database
+        .db
+        .owner(&Principal {
+            issuer: "nftbk:local".into(),
+            subject: "local".into(),
+        })
+        .await
+        .unwrap();
+    let other = database
+        .db
+        .owner(&Principal {
+            issuer: "other".into(),
+            subject: "local".into(),
+        })
+        .await
+        .unwrap();
+    let owner_id = Uuid::parse_str(&owner).unwrap();
+    assert!(matches!(
+        database
+            .db
+            .clone()
+            .with_archive_expiry_exemptions(BTreeSet::from([owner_id, Uuid::nil()]))
+            .await,
+        Err(DatabaseError::Invalid(_))
+    ));
+
+    let build = async |db: &Db, owner: &str| {
+        let backup = create_for_owner(db, owner, specification(), vec![]).await;
+        complete_capture(db, &[None]).await;
+        let claim = db.claim().await.unwrap().unwrap();
+        let blob = BlobStore::new(directory.path())
+            .put(db, &claim, b"archive")
+            .await
+            .unwrap();
+        db.progress(&claim, Progress::Archived(blob)).await.unwrap();
+        backup.archives[0].id.clone()
+    };
+    let get_archive = async |db: &Db, owner: &str, id: &str| {
+        let value = db.get(Resource::Archive, owner, id).await.unwrap().unwrap();
+        serde_json::from_value::<Archive>(value).unwrap()
+    };
+    let id = &build(&database.db, &owner).await;
+    let content = format!("/v2/archives/{id}/content");
+    assert!(
+        get_archive(&database.db, &owner, id)
+            .await
+            .expires_at
+            .is_some()
+    );
+    let db = database
+        .db
+        .clone()
+        .with_archive_expiry_exemptions(BTreeSet::from([owner_id]))
+        .await
+        .unwrap();
+    let app = build_router(state(&db, directory.path(), "https://rpc.example"));
+    let partial_id = &build(&db, &owner).await;
+    let ordinary_id = &build(&db, &other).await;
+    sqlx::query(
+        "UPDATE archives SET expires_at = now() - interval '1 second',
+                state = CASE WHEN id=$1::text::uuid THEN 'partial' ELSE state END",
+    )
+    .bind(partial_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    db.maintenance().await.unwrap();
+
+    assert_eq!(
+        get_archive(&db, &other, ordinary_id).await.state,
+        State::Expired
+    );
+    for (archive_id, expected) in [(id, State::Ready), (partial_id, State::Partial)] {
+        let archive = get_archive(&db, &owner, archive_id).await;
+        assert_eq!(archive.state, expected);
+        assert!(archive.expires_at.is_none());
+    }
+    for resource in [Resource::Backup, Resource::Archive] {
+        let page = db
+            .list(resource, &owner, &Default::default())
+            .await
+            .unwrap();
+        assert_eq!(page.data.len(), 2);
+        for document in page.data {
+            let archive = if matches!(resource, Resource::Backup) {
+                &document["archives"][0]
+            } else {
+                &document
+            };
+            assert_eq!(archive.get("expires_at"), Some(&Value::Null));
+        }
+    }
+    let (status, _, bytes) = request(&app, Method::GET, &content, Value::Null, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, b"archive");
+    let (status, _, body) = request(
+        &app,
+        Method::POST,
+        &format!("/v2/archives/{id}/download-links"),
+        json!({}),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let link: Value = serde_json::from_slice(&body).unwrap();
+    assert!(link["expires_at"].is_string());
+    let url = link["url"].as_str().unwrap();
+    assert_eq!(
+        request(&app, Method::GET, url, Value::Null, None).await.0,
+        StatusCode::OK
+    );
+
+    let deletion = db.delete(Resource::Archive, &owner, id).await.unwrap();
+    assert_eq!(deletion.kind, "delete_archive");
+    let restored = db
+        .with_archive_expiry_exemptions(BTreeSet::new())
+        .await
+        .unwrap();
+    assert!(
+        get_archive(&restored, &owner, partial_id)
+            .await
+            .expires_at
+            .is_some()
+    );
+    restored.maintenance().await.unwrap();
+    assert_eq!(
+        get_archive(&restored, &owner, partial_id).await.state,
+        State::Expired
+    );
     database.close().await;
 }
 
