@@ -3,7 +3,7 @@ name = "nftbk"
 version = "2.2.0"
 edition = "2024"
 description = "A library, server, and CLI tool for backing up NFT metadata and content from EVM and Tezos NFT contracts."
-license = "Apache-2.0"
+license-file = "LICENSE"
 build = "build.rs"
 
 [lib]

@@ -30,6 +30,14 @@ confidence-threshold = 0.8
 # Ignore workspace crates that are not published to a public registry.
 private = { ignore = true }
 
+# The first-party package is licensed separately from its dependencies.
+exceptions = [{ name = "nftbk", allow = ["LicenseRef-MITNC-1.0"] }]
+
+[[licenses.clarify]]
+name = "nftbk"
+expression = "LicenseRef-MITNC-1.0"
+license-files = [{ path = "LICENSE", hash = 0x80dcf4e5 }]
+
 # tezos-rust-sdk fork ships no license metadata; upstream (airgap-it) is MIT.
 [[licenses.clarify]]
 name = "tezos-core"
