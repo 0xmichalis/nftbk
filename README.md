@@ -78,4 +78,5 @@ Run `make all` before submitting a change. See the
 
 ## License
 
-Project-owned code is licensed under [MITNC-1.0](LICENSE). Third-party code and notices remain under their original terms.
+Project-owned code is licensed under [MITNC-1.0](LICENSE). Third-party code
+and notices remain under their original terms.
