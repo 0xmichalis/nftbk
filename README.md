@@ -75,3 +75,8 @@ Run `make all` before submitting a change. See the
 [ci]: https://github.com/0xmichalis/nftbk/actions/workflows/ci.yml
 [coverage-badge]: https://coveralls.io/repos/github/0xmichalis/nftbk/badge.svg?branch=main
 [coverage]: https://coveralls.io/github/0xmichalis/nftbk?branch=main
+
+## License
+
+Project-owned code is licensed under [MITNC-1.0](LICENSE). Third-party code
+and notices remain under their original terms.

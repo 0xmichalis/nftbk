@@ -36,6 +36,7 @@ FROM gcr.io/distroless/cc-debian13:nonroot
 
 WORKDIR /app
 
+COPY --from=builder /usr/src/app/LICENSE /app/LICENSE
 COPY --from=builder /usr/src/app/target/release/nftbk-server /app/nftbk-server
 
 CMD ["/app/nftbk-server", "--listen-address", "0.0.0.0:8080"]
