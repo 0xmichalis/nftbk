@@ -141,13 +141,15 @@ jobs:
         rustup show
 
     - name: Cache build artifacts
+      # Tarpaulin's compiler flags make these artifacts useless to other jobs and
+      # theirs useless here, so this key must not be shared.
       uses: actions/cache@v6
       with:
         path: |
           ~/.cargo/registry
           ~/.cargo/git
           target
-        key: ${{ runner.os }}-cargo-build-${{ hashFiles('**/Cargo.lock') }}
+        key: ${{ runner.os }}-cargo-coverage-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
 
     - name: Cache cargo-tarpaulin binary
       id: cache-cargo-tarpaulin
@@ -167,8 +169,12 @@ jobs:
       # Tarpaulin launches test binaries itself, bypassing the cargo `runner`
       # that unlocks `--report-time`, so this step sets the variable directly.
       # The `checks` job still builds on plain stable.
+      #
+      # `--ignored` adds the PostgreSQL migration and API lifecycle tests to the
+      # same build. The skipped test needs public IPFS gateways.
       env:
         RUSTC_BOOTSTRAP: "1"
+        NFTBK_INTEGRATION_DATABASE_URL: postgres://nftbk:nftbk@localhost:5432/nftbk_v2
       run: |
         cargo tarpaulin \
           --workspace \
@@ -177,16 +183,12 @@ jobs:
           --include-files 'src/**/*' \
           --engine llvm \
           --skip-clean \
+          --ignored \
           --timeout 120 \
           --out Lcov \
           --output-dir . \
-          -- -Z unstable-options --report-time
-
-    - name: Validate PostgreSQL migration and API lifecycles
-      env:
-        NFTBK_INTEGRATION_DATABASE_URL: postgres://nftbk:nftbk@localhost:5432/nftbk_v2
-        SQLX_OFFLINE: "true"
-      run: cargo test --test api_v2_postgres -- --ignored -Z unstable-options --report-time
+          -- -Z unstable-options --report-time \
+          --skip sizes_the_ikb_image_directory_and_a_file_inside_it
 
     - name: Upload coverage to Coveralls
       uses: coverallsapp/github-action@v2
