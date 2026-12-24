@@ -46,8 +46,5 @@ output. Start from the `.example` files.
 
 ## Working agreement
 
-* Change only what was asked. No drive-by refactors, renames or cleanup of
-  adjacent code.
-* Keep existing comments unless your change made them wrong. Don't leave a
-  comment where you deleted code.
+* Don't leave a comment where you deleted code.
 * Rate your confidence in a proposed solution 1-10.
