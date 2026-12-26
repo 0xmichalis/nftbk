@@ -35,7 +35,7 @@ jobs:
     permissions:
       contents: read
       packages: write
-    uses: 0xmichalis/repo-tooling/.github/workflows/docker-image.yml@205f3650d4ec8169a193a2b7278c02048cea6f9e
+    uses: 0xmichalis/repo-tooling/.github/workflows/docker-image.yml@700f7edbc589d08c45145deee78f13739cc7d3e7
     with:
       image: ghcr.io/${{ github.repository_owner }}/nftbk-server
       release-tag: ${{ github.event.inputs.tag || github.ref_name }}
@@ -52,7 +52,7 @@ jobs:
       contents: write # create the release
     steps:
     - name: Create GitHub Release
-      uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+      uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
       with:
         tag_name: ${{ env.RELEASE_TAG }}
         draft: false
