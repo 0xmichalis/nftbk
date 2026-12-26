@@ -25,7 +25,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: 0xmichalis/repo-tooling/actions/cargo-tag@205f3650d4ec8169a193a2b7278c02048cea6f9e
+      - uses: 0xmichalis/repo-tooling/actions/cargo-tag@700f7edbc589d08c45145deee78f13739cc7d3e7
         with:
           before-sha: ${{ github.event.before }}
           token: ${{ github.token }}
