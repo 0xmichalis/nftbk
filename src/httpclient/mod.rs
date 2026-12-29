@@ -1066,10 +1066,7 @@ mod fetch_tests {
         let client = HttpClient::new().with_gateways(vec![(url.clone(), IpfsGatewayType::Path)]);
         assert!(!format!("{client:?}").contains("not-a-real-key"));
         let err = client.fetch(&url).await.unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("HTTP error: status 404 Not Found from [redacted URL]")
-        );
+        assert_eq!(err.to_string(), "HTTP error: status 404 Not Found");
         assert!(!format!("{err:?}").contains("not-a-real-key"));
     }
 

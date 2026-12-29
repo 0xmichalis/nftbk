@@ -807,6 +807,59 @@ async fn create_for_owner(
 
 #[tokio::test]
 #[ignore = "Requires isolated PostgreSQL; run with NFTBK_INTEGRATION_DATABASE_URL"]
+async fn reports_the_failed_metadata_source_only_when_the_token_uri_resolved() {
+    let database = TestDatabase::new(false).await;
+    let directory = tempfile::tempdir().unwrap();
+    let rpc = MockServer::start().await;
+    // The production HTTP client rejects a loopback metadata destination.
+    let uri = format!("{}/metadata?id=42", rpc.uri());
+    Mock::given(method("POST"))
+        .and(path("/rpc"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "jsonrpc": "2.0", "id": 0, "result": format!("0x{}", hex::encode(uri.abi_encode()))
+        })))
+        .mount(&rpc)
+        .await;
+    let mut state = state(
+        &database.db,
+        directory.path(),
+        &format!("{}/rpc?api_key=rpc-secret", rpc.uri()),
+    );
+    let app = build_router(state.clone());
+    let (status, _, body) = request(
+        &app,
+        Method::POST,
+        "/v2/backups",
+        json!(specification()),
+        Some("capture"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let backup: Backup = serde_json::from_slice(&body).unwrap();
+    let claim = database.db.claim().await.unwrap().unwrap();
+    let path = format!("/v2/backups/{}/items?issue=capture_failed", backup.id);
+    let failed_item = async || {
+        let (status, _, body) = request(&app, Method::GET, &path, Value::Null, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!std::str::from_utf8(&body).unwrap().contains("rpc-secret"));
+        let mut items: Collection<Item> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(items.data.len(), 1);
+        items.data.pop().unwrap()
+    };
+
+    assert!(workers::execute(&state, &claim).await.is_err());
+    let item = failed_item().await;
+    assert_eq!(item.metadata_uri, Some(uri));
+    assert_eq!(item.error.unwrap().code, "metadata_capture_failed");
+
+    Arc::make_mut(&mut state.chain_config).0.clear();
+    assert!(workers::execute(&state, &claim).await.is_err());
+    assert_eq!(failed_item().await.metadata_uri, None);
+    database.close().await;
+}
+
+#[tokio::test]
+#[ignore = "Requires isolated PostgreSQL; run with NFTBK_INTEGRATION_DATABASE_URL"]
 async fn counts_failed_files_and_pages_affected_nfts_separately() {
     let database = TestDatabase::new(false).await;
     let db = &database.db;

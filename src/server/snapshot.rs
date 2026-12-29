@@ -10,6 +10,7 @@ use chrono::Utc;
 use tokio::fs;
 use tokio::time::{self, MissedTickBehavior};
 use tracing::debug;
+use url::Url;
 use uuid::Uuid;
 
 use crate::StorageConfig;
@@ -18,7 +19,7 @@ use crate::chain::common::ContractTokenId;
 use crate::chain::evm::EvmBackupProcessor;
 use crate::chain::tezos::TezosSnapshot;
 use crate::httpclient::HttpClient;
-use crate::ipfs::url::extract_ipfs_cid;
+use crate::ipfs::url::{extract_ipfs_cid, is_valid_cid};
 use crate::server::AppState;
 use crate::server::database::r#trait::{Database, Progress};
 use crate::server::model::*;
@@ -115,10 +116,11 @@ where
     )
     .await
     .context("NFT RPC observation timed out")??;
-    let raw = client.fetch(&uri).await?;
+    // Record the token URI before HTTP resolution can substitute a gateway.
+    let uri = item.metadata_uri.insert(uri);
+    let raw = client.fetch(uri).await?;
     let metadata: C::Metadata = serde_json::from_slice(&raw)?;
     let blob = state.storage.put(state.db.as_ref(), claim, &raw).await?;
-    item.metadata_uri = Some(uri.clone());
     item.metadata_sha256 = Some(blob.sha256.clone());
     item.observed_at = Some(Utc::now());
     item.assets.push(Asset {
@@ -131,7 +133,7 @@ where
         observed_at: item.observed_at,
         path: format!("{}/metadata.json", item.nft.directory()),
         sha256: Some(blob.sha256),
-        cid: extract_ipfs_cid(&uri),
+        cid: extract_ipfs_cid(uri),
         size_bytes: Some(blob.size_bytes),
         state: State::Ready,
         error: None,
@@ -167,6 +169,22 @@ where
     Ok(())
 }
 
+fn is_remote_source(uri: &str) -> bool {
+    // Limit failed observations to a URI (RFC 9110 §4.1), never an inline payload.
+    if uri.len() > 8_000 || uri.chars().any(char::is_control) {
+        return false;
+    }
+    match Url::parse(uri) {
+        Ok(url) => {
+            matches!(url.scheme(), "http" | "https" | "ipfs" | "ar")
+                && url.has_host()
+                && url.username().is_empty()
+                && url.password().is_none()
+        }
+        Err(_) => uri.split(['/', '?', '#']).next().is_some_and(is_valid_cid),
+    }
+}
+
 pub async fn capture(state: &AppState, claim: &Claim) -> Result<()> {
     let context = state.db.context(claim).await?;
     let mut items: Vec<Item> = serde_json::from_value(context["items"].clone())?;
@@ -189,10 +207,13 @@ pub async fn capture(state: &AppState, claim: &Claim) -> Result<()> {
             continue;
         }
         if item.metadata_sha256.is_none() {
+            // A retry can fail before it resolves the token URI.
+            item.metadata_uri = None;
             if let Err(error) =
                 observe_item(state, claim, item, &client, &mut tezos, token_count).await
             {
                 item.state = State::Failed;
+                item.metadata_uri = item.metadata_uri.take().filter(|uri| is_remote_source(uri));
                 item.error = Some(failure(
                     "metadata_capture_failed",
                     &format!("NFT metadata could not be captured: {error:#}"),
@@ -998,6 +1019,41 @@ mod pin_sizes_tests {
 }
 
 #[cfg(test)]
+mod is_remote_source_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_remote_content_locations_without_userinfo() {
+        for uri in [
+            "https://nft.example/metadata?id=42",
+            "ipfs://cid/metadata.json",
+            "ar://transaction/metadata",
+            "QmXoypizjW3WknFiJnKLwHCnL72vedxjQkDDP1mXWo6uco/42.json",
+        ] {
+            assert!(is_remote_source(uri));
+        }
+        for uri in [
+            "data:application/json,{}",
+            "{}",
+            "file:///tmp/metadata",
+            "https://user:secret@example.com/",
+            "https://example.com/\0",
+        ] {
+            assert!(!is_remote_source(uri));
+        }
+    }
+
+    #[test]
+    fn bounds_the_uri_in_bytes() {
+        let prefix = "https://nft.example/";
+        let mut uri = format!("{prefix}{}", "x".repeat(8_000 - prefix.len()));
+        assert!(is_remote_source(&uri));
+        uri.push('x');
+        assert!(!is_remote_source(&uri));
+    }
+}
+
+#[cfg(test)]
 mod capture_tests {
     use std::sync::Arc;
 
@@ -1076,7 +1132,7 @@ mod capture_tests {
         assert_eq!(item.block_reference.as_deref(), Some(NEXT_BLOCK));
     }
 
-    async fn capture_failure(metadata_status: u16, asset_status: u16) -> (Item, bool) {
+    async fn capture_failure(metadata_status: u16, asset_status: u16) -> (Item, bool, String) {
         let directory = tempfile::tempdir().unwrap();
         let server = MockServer::start().await;
         let uri = format!("{}/metadata?api_key=metadata-secret", server.uri());
@@ -1137,38 +1193,45 @@ mod capture_tests {
         let succeeded = capture(&state, &claim).await.is_ok();
         let context = db.operation_context.lock().unwrap();
         let item = serde_json::from_value(context.as_ref().unwrap()["items"][0].clone()).unwrap();
-        (item, succeeded)
+        assert!(!serde_json::to_string(&item).unwrap().contains("rpc-secret"));
+        (item, succeeded, server.uri())
     }
 
     #[tokio::test]
     async fn persists_metadata_failure_details_without_endpoint_credentials() {
-        let (item, succeeded) = capture_failure(404, 200).await;
+        let (item, succeeded, origin) = capture_failure(404, 200).await;
         assert!(!succeeded);
         assert_eq!(item.state, State::Failed);
+        assert_eq!(
+            item.metadata_uri,
+            Some(format!("{origin}/metadata?api_key=metadata-secret"))
+        );
         let error = item.error.unwrap();
         assert_eq!(error.code, "metadata_capture_failed");
         assert!(error.message.contains("404 Not Found"));
-        assert!(error.message.contains("[redacted URL]"));
+        assert!(!error.message.contains("[redacted URL]"));
         assert!(!error.message.contains("secret"));
         assert!(!error.message.contains("127.0.0.1"));
     }
 
     #[tokio::test]
     async fn persists_asset_failure_details_without_endpoint_credentials() {
-        let (item, succeeded) = capture_failure(200, 403).await;
+        let (item, succeeded, origin) = capture_failure(200, 403).await;
         assert!(succeeded);
         assert_eq!(item.state, State::Partial);
-        let error = item
+        let image = item
             .assets
             .iter()
             .find(|asset| asset.role == "image")
-            .unwrap()
-            .error
-            .as_ref()
             .unwrap();
+        assert_eq!(
+            image.source_uri,
+            Some(format!("{origin}/image.png?api_key=asset-secret"))
+        );
+        let error = image.error.as_ref().unwrap();
         assert_eq!(error.code, "asset_capture_failed");
         assert!(error.message.contains("403 Forbidden"));
-        assert!(error.message.contains("[redacted URL]"));
+        assert!(!error.message.contains("[redacted URL]"));
         assert!(!error.message.contains("secret"));
         assert!(!error.message.contains("127.0.0.1"));
     }
@@ -1304,7 +1367,7 @@ mod observe_with_tests {
     };
 
     #[tokio::test]
-    async fn rejects_invalid_metadata_before_retaining_blobs_or_mutating_the_item() {
+    async fn retains_only_the_source_uri_when_metadata_is_invalid() {
         let directory = tempfile::tempdir().unwrap();
         let db = Arc::new(MockDatabase::default());
         let mut state = state(db.clone(), directory.path());
@@ -1334,7 +1397,7 @@ mod observe_with_tests {
         );
         let claim:Claim = serde_json::from_value(json!({"operation":{"id":"op","kind":"capture","target_id":"snapshot","state":"running","attempts":1,"created_at":Utc::now(),"updated_at":Utc::now(),"error":null},"owner_id":"owner","lease_token":"lease","specification":null,"plan":[]})).unwrap();
         assert!(observe(&state, &claim, &mut item).await.is_err());
-        assert!(item.metadata_uri.is_none());
+        assert_eq!(item.metadata_uri, Some(uri));
         assert!(item.metadata_sha256.is_none());
         assert!(item.observed_at.is_none());
         assert!(item.assets.is_empty());

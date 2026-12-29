@@ -1758,7 +1758,7 @@ mod process_nfts_tests {
         assert_eq!(
             archive_out.errors[0],
             format!(
-                "Failed to fetch content for {}: HTTP error: status 500 Internal Server Error from [redacted URL]",
+                "Failed to fetch content for {}: HTTP error: status 500 Internal Server Error",
                 create_test_token()
             )
         );
