@@ -19,7 +19,7 @@ use uuid::Uuid;
 use crate::server::AppState;
 use crate::server::api::{ApiProblem, ProblemJson};
 use crate::server::billing;
-use crate::server::database::r#trait::{Create, Creation, DatabaseError, Page};
+use crate::server::database::r#trait::{Create, Creation, DatabaseError, ItemIssue, Page};
 use crate::server::model::*;
 use crate::server::storage::{DownloadGrant, sign_download, verify_download};
 
@@ -124,6 +124,13 @@ impl FromRequestParts<AppState> for ApiPage {
                 422,
                 "invalid_limit",
                 "limit must be between 1 and 100",
+            ));
+        }
+        if page.issue == Some(ItemIssue::NoIpfs) && page.ipfs_only == Some(true) {
+            return Err(problem(
+                422,
+                "invalid_filter",
+                "issue=no_ipfs conflicts with ipfs_only=true",
             ));
         }
         if let Some(cursor) = &page.cursor {
@@ -373,11 +380,11 @@ async fn listing(
             .await?
             .ok_or(DatabaseError::NotFound)?;
     }
-    if page.ipfs_only.is_some() && !matches!(resource, Resource::Item) {
+    if (page.ipfs_only.is_some() || page.issue.is_some()) && !matches!(resource, Resource::Item) {
         return Err(problem(
             422,
             "invalid_filter",
-            "ipfs_only filters backup items",
+            "ipfs_only and issue filter backup items",
         ));
     }
     let mut collection = state.db.list(resource, owner, page).await?;
@@ -464,7 +471,11 @@ pub async fn get_backup(
 ) -> Result<Response, ApiError> {
     read(&state, &owner, Resource::Backup, &id, &headers).await
 }
-#[utoipa::path(get,tag="Backups",path="/v2/backups/{id}/items",params(("id"=String,Path,description="Resource UUID"),Page),responses((status=200,body=Collection<Item>)),security(("bearer_auth"=[])))]
+#[utoipa::path(get,tag="Backups",path="/v2/backups/{id}/items",
+    params(("id"=String,Path,description="Resource UUID"), Page,
+           ("ipfs_only"=Option<bool>,Query,description="Only NFTs with at least one asset CID"),
+           ("issue"=inline(Option<ItemIssue>),Query,description="Filter by failed metadata or asset capture, or by lack of IPFS CIDs")),
+    responses((status=200,body=Collection<Item>)),security(("bearer_auth"=[])))]
 pub async fn list_items(
     AxumState(state): AxumState<AppState>,
     Extension(owner): Extension<String>,
@@ -474,7 +485,7 @@ pub async fn list_items(
     validate_id(&id)?;
     state
         .db
-        .get(Resource::Backup, &owner, &id)
+        .backup_status(&owner, &id)
         .await?
         .ok_or(DatabaseError::NotFound)?;
     page.backup_id = Some(id);

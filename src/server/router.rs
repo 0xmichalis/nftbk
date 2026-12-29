@@ -278,6 +278,24 @@ mod build_router_tests {
             ),
             (
                 Method::GET,
+                "/v2/backups?issue=capture_failed",
+                "",
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                Method::GET,
+                "/v2/backups/11111111-1111-4111-8111-111111111111/items?issue=unknown",
+                "",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                Method::GET,
+                "/v2/backups/11111111-1111-4111-8111-111111111111/items?issue=no_ipfs&ipfs_only=true",
+                "",
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                Method::GET,
                 "/v2/backups/not-an-id",
                 "",
                 StatusCode::BAD_REQUEST,
@@ -486,6 +504,22 @@ mod openapi_tests {
             _ => {}
         }
     }
+
+    #[test]
+    fn documents_optional_item_query_filters() {
+        let api = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let parameters = |path: &str| api["paths"][path]["get"]["parameters"].as_array().unwrap();
+        let items = parameters("/v2/backups/{id}/items");
+        for name in ["issue", "ipfs_only", "state"] {
+            let filter = items.iter().find(|p| p["name"] == name).unwrap();
+            assert_eq!(filter["in"], "query", "{filter}");
+            assert_ne!(filter["required"], true);
+        }
+        for name in ["issue", "ipfs_only"] {
+            assert!(!parameters("/v2/backups").iter().any(|p| p["name"] == name));
+        }
+    }
+
     #[test]
     fn publishes_resolvable_schemas_and_declares_every_path_parameter() {
         let api = serde_json::to_value(ApiDoc::openapi()).unwrap();

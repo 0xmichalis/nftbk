@@ -32,8 +32,16 @@ impl std::fmt::Display for DatabaseError {
 }
 impl std::error::Error for DatabaseError {}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemIssue {
+    CaptureFailed,
+    NoIpfs,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, utoipa::IntoParams)]
 #[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
 pub struct Page {
     pub cursor: Option<String>,
     pub limit: Option<u16>,
@@ -44,7 +52,11 @@ pub struct Page {
     pub cid: Option<String>,
     pub backup_id: Option<String>,
     pub pin_set_id: Option<String>,
+    // These filters are documented on the backup items route only.
+    #[param(ignore)]
     pub ipfs_only: Option<bool>,
+    #[param(ignore)]
+    pub issue: Option<ItemIssue>,
 }
 
 #[derive(Debug, Clone)]

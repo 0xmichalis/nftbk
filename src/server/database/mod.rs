@@ -271,17 +271,26 @@ impl Database for Db {
             ("cid", &page.cid),
             ("backup_id", &page.backup_id),
         ] {
-            if let Some(value) = value {
-                if matches!(resource, Resource::Pin)
-                    && matches!(key, "chain_id" | "contract_address" | "token_id")
-                {
-                    continue;
+            let Some(value) = value else { continue };
+            match (resource, key) {
+                (Resource::Pin, "chain_id" | "contract_address" | "token_id") => continue,
+                // Filter item columns before building documents with nested assets.
+                (Resource::Item, "backup_id") => {
+                    query
+                        .push(" AND backup_id=")
+                        .push_bind(value)
+                        .push("::text::uuid");
                 }
-                query
-                    .push(" AND document->>")
-                    .push_bind(key)
-                    .push("=")
-                    .push_bind(value);
+                (Resource::Item, "state") => {
+                    query.push(" AND state=").push_bind(value);
+                }
+                _ => {
+                    query
+                        .push(" AND document->>")
+                        .push_bind(key)
+                        .push("=")
+                        .push_bind(value);
+                }
             }
         }
         if matches!(resource, Resource::Pin)
@@ -305,10 +314,20 @@ impl Database for Db {
             }
             query.push(")");
         }
-        if matches!(resource, Resource::Item) && page.ipfs_only == Some(true) {
-            query.push(
-                " AND EXISTS(SELECT 1 FROM item_assets a WHERE a.item_id=api_items.id AND a.cid IS NOT NULL)",
-            );
+        if matches!(resource, Resource::Item) {
+            if page.issue == Some(ItemIssue::CaptureFailed) {
+                query.push(" AND state IN ('failed','partial')");
+            }
+            if page.ipfs_only == Some(true) || page.issue == Some(ItemIssue::NoIpfs) {
+                query.push(if page.issue == Some(ItemIssue::NoIpfs) {
+                    " AND NOT "
+                } else {
+                    " AND "
+                });
+                query.push(
+                    "EXISTS(SELECT 1 FROM item_assets a WHERE a.item_id=api_items.id AND a.cid IS NOT NULL)",
+                );
+            }
         }
         if let Some(pin_set_id) = &page.pin_set_id {
             query
