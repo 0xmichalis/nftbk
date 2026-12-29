@@ -23,7 +23,7 @@ pub(super) fn bearer_token_for(
 }
 
 pub(crate) fn create_http_error(status: reqwest::StatusCode) -> anyhow::Error {
-    anyhow::anyhow!("HTTP error: status {status} from [redacted URL]")
+    anyhow::anyhow!("HTTP error: status {status}")
 }
 
 pub(crate) async fn try_fetch_response(
@@ -253,7 +253,7 @@ async fn try_get_content_length(
 }
 
 fn missing_content_length(method: Method) -> anyhow::Error {
-    anyhow::anyhow!("{method} response missing Content-Length for [redacted URL]")
+    anyhow::anyhow!("{method} response missing Content-Length")
 }
 
 fn extract_content_length(response: &reqwest::Response) -> Option<u64> {
@@ -341,6 +341,19 @@ pub(crate) async fn try_head_content_length(
                 Err(gateway_err) => (Err(gateway_err), None),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod missing_content_length_tests {
+    use super::*;
+
+    #[test]
+    fn reports_the_method_and_missing_header() {
+        assert_eq!(
+            missing_content_length(Method::HEAD).to_string(),
+            "HEAD response missing Content-Length"
+        );
     }
 }
 
