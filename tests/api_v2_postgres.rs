@@ -182,6 +182,7 @@ async fn migrates_legacy_records_without_losing_locations_or_ipfs_coverage() {
     assert_ne!(backup.id, "legacy-task");
     assert_eq!(backup.provenance, "legacy");
     assert_eq!(backup.nft_count, 2);
+    assert_eq!(backup.failed_file_count, 0);
     assert_eq!(
         database
             .db
@@ -802,6 +803,106 @@ async fn create_for_owner(
         .await
         .unwrap();
     serde_json::from_value(value).unwrap()
+}
+
+#[tokio::test]
+#[ignore = "Requires isolated PostgreSQL; run with NFTBK_INTEGRATION_DATABASE_URL"]
+async fn counts_failed_files_and_pages_affected_nfts_separately() {
+    let database = TestDatabase::new(false).await;
+    let db = &database.db;
+    let directory = tempfile::tempdir().unwrap();
+    let app = build_router(state(db, directory.path(), "https://rpc.example"));
+    let owner = db
+        .owner(&Principal {
+            issuer: "nftbk:local".into(),
+            subject: "local".into(),
+        })
+        .await
+        .unwrap();
+    let mut spec = specification();
+    spec.nfts = (1..=3)
+        .map(|id| Nft {
+            token_id: id.to_string(),
+            ..nft()
+        })
+        .collect();
+    let backup = create_for_owner(db, &owner, spec, vec![]).await;
+    assert_eq!(backup.failed_file_count, 0);
+
+    sqlx::query(
+        "UPDATE backup_items SET state=CASE token_id
+        WHEN '1' THEN 'failed' WHEN '2' THEN 'partial' ELSE 'ready' END
+        WHERE backup_id=$1::text::uuid",
+    )
+    .bind(&backup.id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO item_assets(item_id,role,path,state,cid)
+        SELECT i.id,a.role,a.role,a.state,a.cid FROM backup_items i
+        JOIN (VALUES ('2','image','failed',NULL),('2','video','failed',NULL),
+                     ('2','metadata','ready','cid'),('3','image','unsupported',NULL))
+             a(token_id,role,state,cid) USING (token_id)
+        WHERE i.backup_id=$1::text::uuid",
+    )
+    .bind(&backup.id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let (_, _, bytes) = request(&app, Method::GET, "/v2/backups", Value::Null, None).await;
+    let backups: Collection<Backup> = serde_json::from_slice(&bytes).unwrap();
+    let summary = &backups.data[0];
+    assert_eq!(summary.captured_count, 1);
+    assert_eq!(summary.failed_count, 2);
+    assert_eq!(summary.failed_file_count, 3);
+
+    let items = async |query: &str| {
+        let path = format!("/v2/backups/{}/items?{query}", backup.id);
+        let (status, _, bytes) = request(&app, Method::GET, &path, Value::Null, None).await;
+        assert_eq!(status, StatusCode::OK);
+        serde_json::from_slice::<Collection<Item>>(&bytes).unwrap()
+    };
+    let first = items("issue=capture_failed&limit=1").await;
+    let cursor = first.next_cursor.unwrap();
+    let second = items(&format!("issue=capture_failed&limit=1&cursor={cursor}")).await;
+    assert_eq!(second.next_cursor, None);
+    assert_eq!(first.data.len(), 1);
+    assert_eq!(second.data.len(), 1);
+    let mut failed = [
+        first.data[0].nft.token_id.as_str(),
+        second.data[0].nft.token_id.as_str(),
+    ];
+    failed.sort();
+    assert_eq!(failed, ["1", "2"]);
+    for (query, expected) in [
+        ("state=ready", vec!["3"]),
+        ("issue=no_ipfs", vec!["1", "3"]),
+        ("ipfs_only=true", vec!["2"]),
+        ("issue=capture_failed&ipfs_only=true", vec!["2"]),
+    ] {
+        let page = items(query).await;
+        let mut ids: Vec<_> = page
+            .data
+            .iter()
+            .map(|item| item.nft.token_id.as_str())
+            .collect();
+        ids.sort();
+        assert_eq!(ids, expected, "{query}");
+    }
+    let other_owner = db
+        .owner(&Principal {
+            issuer: "nftbk:local".into(),
+            subject: "another".into(),
+        })
+        .await
+        .unwrap();
+    let other = create_for_owner(db, &other_owner, specification(), vec![]).await;
+    let path = format!("/v2/backups/{}/items?issue=no_ipfs", other.id);
+    let (status, _, _) = request(&app, Method::GET, &path, Value::Null, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    database.close().await;
 }
 
 async fn complete_capture(db: &Db, cids: &[Option<&str>]) {

@@ -179,7 +179,11 @@ pub struct Backup {
     pub state: State,
     pub nft_count: u32,
     pub captured_count: u32,
+    /// NFTs with a failed metadata or asset capture.
     pub failed_count: u32,
+    /// One file per failed metadata capture, plus each failed asset.
+    #[serde(default)]
+    pub failed_file_count: u32,
     pub archives: Vec<Archive>,
     pub pin_sets: Vec<PinSet>,
     pub operation_id: Option<String>,
